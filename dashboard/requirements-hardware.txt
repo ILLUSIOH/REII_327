@@ -1,0 +1,2 @@
+# Optional. Simulation needs no third-party Python packages.
+pyserial>=3.5,<4
