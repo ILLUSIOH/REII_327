@@ -12,12 +12,14 @@ import unittest
 from unittest.mock import Mock, patch
 from dashboard_core import (DashboardClient,PROTOCOL,load_config,validate_config,
     route_clear,plan_route,zvd_parameters,shaped_reference,motion_parameters,JsonLineParser)
-from dashboard_transports import (LATERAL_OUTPUTS, BrakeBenchTransport, LateralPwmBenchTransport,
+from dashboard_transports import (LATERAL_OUTPUTS, BrakeBenchTransport, BrakeReleaseInterrupted, LateralEnableMappingLost, LateralPwmBenchTransport,
     PwmBenchTransport, SensorBenchSample, SensorBenchTransport, SimulationTransport, WirelessBrakeBenchTransport,
-    WirelessLateralEncoderBenchTransport, WirelessLateralPwmBenchTransport, WirelessLoadBenchTransport,
+    WirelessLateralEncoderBenchTransport, WirelessLateralMotionTransport, WirelessLateralPwmBenchTransport, WirelessLoadBenchTransport,
     VerticalBrakeReleaseUnavailable, WirelessMonitorTransport, WirelessVerticalEncoderBenchTransport, connect_brake_bench)
 from sensor_bench_panel import CAPTURE_SAMPLES, LoadCapture, LoadCellCalibration, SensorBenchPanel, hoist_pulley_scale
-from sensor_measurements import load_hx711_scale, save_hx711_scale
+from sensor_measurements import (
+    LateralTravelCalibration, load_hx711_scale, load_lateral_scale, save_hx711_scale, save_lateral_scale,
+)
 
 ROOT=Path(__file__).resolve().parent
 
@@ -133,6 +135,40 @@ class DashboardTests(unittest.TestCase):
         self.advance(15)
         self.assertAlmostEqual(self.app.telemetry['s_m'],1.0)
 
+    def test_distance_steps_use_the_latest_position_and_the_axis_jog_speed(self):
+        self.home()
+        for axis, direction, distance in (('lateral', 1, .4), ('lateral', -1, .1),
+                                          ('hoist', -1, .15), ('hoist', 1, .1)):
+            position = 's_m' if axis == 'lateral' else 'h_m'
+            other = 'h_m' if axis == 'lateral' else 's_m'
+            target = self.app.telemetry[position] + direction * distance
+            other_position = self.app.telemetry[other]
+            self.app.move_step(axis, direction, distance)
+            command = self.app.commands[self.app.active_id]['message']
+            self.assertEqual((command['type'], command['axis']), ('MOVE', axis))
+            self.assertAlmostEqual(command['target_m'], target)
+            self.assertEqual(command['speed_mps'], self.c['jog_speed_mps'][axis])
+            self.advance(10)
+            self.assertIsNone(self.app.active_id)
+            self.assertAlmostEqual(self.app.telemetry[position], target)
+            self.assertAlmostEqual(self.app.telemetry[other], other_position)
+
+    def test_distance_steps_keep_reference_limit_and_obstacle_checks(self):
+        with self.assertRaisesRegex(ValueError, 'HOME both axes'):
+            self.app.move_step('lateral', 1, .1)
+        self.home()
+        with self.assertRaisesRegex(ValueError, 'Outside permitted travel'):
+            self.app.move_step('lateral', -1, .1)
+        for distance in (0, -.1, float('nan')):
+            with self.subTest(distance=distance), self.assertRaises(ValueError):
+                self.app.move_step('lateral', 1, distance)
+        self.app.move('Hoist only', None, .45, None, .15)
+        self.advance(12)
+        command_count = len(self.app.commands)
+        with self.assertRaisesRegex(ValueError, 'expanded obstacle'):
+            self.app.move_step('lateral', 1, 2)
+        self.assertEqual(len(self.app.commands), command_count)
+
     def test_stop_cancels_pending_motion_retries(self):
         self.home();self.link.paused=True
         self.app.move('Trolley only',2.0,1.45,.2,.15)
@@ -162,6 +198,65 @@ class DashboardTests(unittest.TestCase):
         self.assertIsNone(self.app.jog);self.assertFalse(self.app.queue)
         self.app.fault_reset();self.advance(.3)
         self.assertFalse(self.app.tripped);self.assertTrue(self.app.idle())
+
+    def test_armed_link_loss_starts_a_controlled_stop_at_100_ms(self):
+        self.home()
+        device = self.link.device
+        device.connection_loss_fault_enabled = True
+        self.app.move_step('lateral', 1, .8, zvd=False)
+        self.advance(1)
+        self.link.paused = True
+        start = device.radio_lost_at
+        self.clock.now = start + .099
+        self.app.pump()
+        speed_before_stop = device.vs
+        self.assertEqual(device.state, 'MOVING')
+        self.assertNotIn('LINK_TIMEOUT', device.faults)
+        self.clock.now = start + .100
+        self.app.pump()
+        self.assertEqual(device.state, 'STOPPING')
+        self.assertIn('LINK_TIMEOUT', device.faults)
+        self.assertEqual(device.brake, 'HOLD REQUESTED')
+        self.assertGreater(device.vs, 0)
+        self.assertLess(device.vs, speed_before_stop)
+
+        self.link.paused = False
+        self.advance(1)
+        self.assertEqual(device.state, 'FAULT')
+        self.assertEqual(device.vs, 0)
+        self.assertIsNone(device.profile)
+        self.assertIn('LINK_TIMEOUT', device.faults)
+        self.app.fault_reset()
+        self.advance(.3)
+        self.assertTrue(self.app.idle())
+        self.assertIsNone(device.profile)
+
+    def test_simulated_power_cut_clears_brake_release_and_requires_reset_after_restoration(self):
+        device = self.link.device
+        device.connection_loss_fault_enabled = True
+        self.app.request_brake(False)
+        self.app.pump()
+        self.assertEqual(device.brake, 'RELEASE REQUESTED')
+
+        self.link.set_power_loss(True, self.clock())
+        self.advance(.09)
+        self.assertEqual(device.brake, 'RELEASE REQUESTED')
+        self.link.set_power_loss(False, self.clock())
+        self.advance(.1)
+        self.assertNotIn('ESP32_POWER_LOSS', device.faults)
+
+        self.link.set_power_loss(True, self.clock())
+        self.advance(.101)
+        self.assertEqual(device.brake, 'HOLD REQUESTED')
+        self.assertIn('ESP32_POWER_LOSS', device.faults)
+        self.link.set_power_loss(False, self.clock())
+        self.advance(.3)
+        self.assertEqual(device.faults, {'ESP32_POWER_LOSS'})
+        self.assertEqual(self.app.telemetry['state'], 'FAULT')
+        self.app.fault_reset()
+        self.advance(.3)
+        self.assertTrue(self.app.idle())
+        self.assertEqual(device.brake, 'HOLD REQUESTED')
 
     def test_return_link_loss_withholds_active_even_when_stop_is_lost(self):
         self.home()
@@ -498,19 +593,21 @@ class LateralBenchTests(unittest.TestCase):
     def test_motor_stays_blocked_until_mapping_and_valid_parameters(self):
         bench = self.connect()
         with self.assertRaisesRegex(ValueError, 'PA3'):
-            bench.run_motor('2 R', 20, 200, self.stop)
+            bench.run_motor('1 R', 20, 200, self.stop)
         bench.confirm_enable_mapping()
+        with self.assertRaisesRegex(ValueError, 'shared lateral drive'):
+            bench.run_motor('2 R', 20, 200, self.stop)
         for duty, ms in ((9,200), (51,200), (20,501)):
             with self.assertRaisesRegex(ValueError, '10–50%'):
-                bench.run_motor('2 R', duty, ms, self.stop)
+                bench.run_motor('1 R', duty, ms, self.stop)
         self.assertEqual(self.port.commands, ['LAT STATUS', 'LAT MAP 3'])
 
     def test_motor_uses_one_bounded_request_and_logs_encoder_delta(self):
         bench = self.connect()
         bench.confirm_enable_mapping()
-        row, = bench.run_motor('2 R', 20, 200, self.stop)
+        row, = bench.run_motor('1 R', 20, 200, self.stop)
         self.assertEqual(self.port.commands[-4:],
-                         ['LAT STATUS', 'LAT ARM DRIVE', 'LAT JOG 2 R 20 200', 'LAT STATUS'])
+                         ['LAT STATUS', 'LAT ARM DRIVE', 'LAT JOG 1 R 20 200', 'LAT STATUS'])
         self.assertEqual((row['test'], row['outcome'], row['enable_off'], row['encoder_delta']),
                          ('motor', 'complete', '0', -82))
         self.assertEqual(self.port.state, 'idle')
@@ -600,7 +697,7 @@ class SensorBenchTests(unittest.TestCase):
         cell.tare([1000] * CAPTURE_SAMPLES)
         for mass, raw in ((1, 900), (2, 790), (3, 700)):
             cell.calibrate([raw] * CAPTURE_SAMPLES, mass)
-        self.assertAlmostEqual(cell.scale, -101.0)
+        self.assertAlmostEqual(cell.scale, -1420 / 14)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'hx711_calibration.json'
             self.assertIsNone(load_hx711_scale(path))
@@ -610,7 +707,8 @@ class SensorBenchTests(unittest.TestCase):
             restored = LoadCellCalibration(load_hx711_scale(path))
             self.assertIsNone(restored.mass(898))
             restored.tare([1100] * CAPTURE_SAMPLES)
-            self.assertAlmostEqual(restored.mass(898), 2.0)
+            self.assertEqual(restored.mass(1100), 0.0)
+            self.assertAlmostEqual(restored.mass(898), 202 * 14 / 1420)
 
     def test_saving_requires_distinct_masses_without_replacing_saved_calibration(self):
         cell = LoadCellCalibration()
@@ -638,6 +736,42 @@ class SensorBenchTests(unittest.TestCase):
                      (1440, float('inf'), 107, 20), (1440, 50, 107, 0)):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 hoist_pulley_scale(*args)
+
+
+class LateralTravelCalibrationTests(unittest.TestCase):
+    def test_wheel_scale_converts_signed_counts_and_count_rate_with_slip_allowance(self):
+        calibration = LateralTravelCalibration()
+        self.assertTrue(calibration.using_wheel_estimate)
+        self.assertAlmostEqual(calibration.metres(360), .17530087007031045)
+        self.assertAlmostEqual(calibration.metres(-720.0), -.3506017401406209)
+        self.assertIsNone(calibration.metres(None))
+
+    def test_measured_legs_fit_one_signed_factor_for_distance_and_count_rate(self):
+        calibration = LateralTravelCalibration()
+        calibration.add_trial(1.0, -1004)
+        calibration.add_trial(2.0, 1998)
+        self.assertFalse(calibration.using_wheel_estimate)
+        self.assertAlmostEqual(calibration.scale, -1000.0)
+        self.assertAlmostEqual(calibration.metres(-1250), 1.25)
+        self.assertAlmostEqual(calibration.metres(250), -.25)
+        self.assertAlmostEqual(calibration.metres(-400.0), .4)
+
+    def test_invalid_trials_preserve_factor_and_saved_fit_keeps_trial_data(self):
+        calibration = LateralTravelCalibration()
+        calibration.add_trial(2.0, 2020)
+        for distance, count in ((1, 0), (0, 100), (float('nan'), 100)):
+            with self.subTest(distance=distance, count=count), self.assertRaises(ValueError):
+                calibration.add_trial(distance, count)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'lateral_encoder_calibration.json'
+            self.assertIsNone(load_lateral_scale(path))
+            save_lateral_scale(path, calibration)
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(saved['distance_trials'], [{'reference_m': 2.0, 'signed_counts': 2020}])
+            restored = LateralTravelCalibration(load_lateral_scale(path))
+            self.assertFalse(restored.using_wheel_estimate)
+            self.assertEqual(restored.metres(2020), 2.0)
+            self.assertAlmostEqual(restored.metres(-1010), -1.0)
 
 
 class LoadCaptureTests(unittest.TestCase):
@@ -688,7 +822,8 @@ class LoadCaptureTests(unittest.TestCase):
 
 class BrakeBenchTests(unittest.TestCase):
     STOP = ('BRK STOP', 'BRK_STOPPED,magnet=0,latch=0')
-    ARM = ('BRK ARM 5 2', 'BRK_ARMED,magnet=0,latch=0,pulse_ms=250,arm_ms=10000')
+    FEATURES = ('BRK FEATURES', 'BRK_FEATURES,lease_ms=100,isolated=1')
+    ARM = ('BRK ARM 5 2 1', 'BRK_ARMED,magnet=0,latch=0,pulse_ms=250,arm_ms=10000')
     RELEASE = ('BRK RELEASE', 'BRK_RELEASE,magnet=1,latch=1')
 
     @staticmethod
@@ -727,13 +862,15 @@ class BrakeBenchTests(unittest.TestCase):
     def test_connect_releases_simulation_and_preserves_physical_high(self):
         port = FakeBrakePort(self.STOP, self.status(upper=1, simulated=1),
                              ('BRK HOME 0', 'BRK_HOME,simulated=0,magnet=0,latch=0'),
-                             self.status(upper=1), ('BRK ARM 5 2', 'BRK_BLOCKED,home_inhibit'), self.STOP)
+                             self.status(upper=1), self.FEATURES,
+                             ('BRK ARM 5 2 1', 'BRK_BLOCKED,home_inhibit'), self.STOP)
         with patch('dashboard_transports.open_serial_port', return_value=port):
             bench = BrakeBenchTransport('COM9')
         self.addCleanup(bench.close)
         self.assertEqual(bench.status_at_connect, (1, False, False, False))
         self.assertFalse(bench.deactivate_brake())
-        self.assertEqual(port.commands, ['BRK STOP', 'BRK STATUS', 'BRK HOME 0', 'BRK STATUS', 'BRK ARM 5 2', 'BRK STOP'])
+        self.assertEqual(port.commands, ['BRK STOP', 'BRK STATUS', 'BRK HOME 0', 'BRK STATUS',
+                                         'BRK FEATURES', 'BRK ARM 5 2 1', 'BRK STOP'])
 
     def test_simulated_upper_press_and_release_both_confirm_low(self):
         bench, port = self.connect(('BRK HOME 1', 'BRK_HOME,simulated=1,magnet=0,latch=0'),
@@ -745,14 +882,14 @@ class BrakeBenchTests(unittest.TestCase):
         self.assertEqual(port.commands[2:], ['BRK HOME 1', 'BRK STATUS', 'BRK HOME 0'])
 
     def test_deactivation_starts_once_and_keeps_magnet_on_after_latch_ends(self):
-        bench, port = self.connect(self.ARM, self.RELEASE,
+        bench, port = self.connect(self.FEATURES, self.ARM, self.RELEASE,
                                    self.status(magnet=1, latch=1, command='BRK KEEP'),
                                    self.status(magnet=1, latch=0, command='BRK KEEP'))
         activate_requested = Event()
         self.assertTrue(bench.deactivate_brake(activate_requested))
         self.assertEqual(bench.keep_release(activate_requested), (0, False, True, True))
         self.assertEqual(bench.keep_release(activate_requested), (0, False, True, False))
-        self.assertEqual(port.commands[2:], ['BRK ARM 5 2', 'BRK RELEASE', 'BRK KEEP', 'BRK KEEP'])
+        self.assertEqual(port.commands[2:], ['BRK FEATURES', 'BRK ARM 5 2 1', 'BRK RELEASE', 'BRK KEEP', 'BRK KEEP'])
 
     def test_activate_brake_sends_stop(self):
         bench, port = self.connect(self.STOP)
@@ -765,7 +902,7 @@ class BrakeBenchTests(unittest.TestCase):
             bench.activate_brake()
 
     def test_activate_during_release_start_clears_outputs(self):
-        bench, port = self.connect(self.ARM, self.RELEASE, self.STOP)
+        bench, port = self.connect(self.FEATURES, self.ARM, self.RELEASE, self.STOP)
         activate_requested = Event()
         write = port.write
 
@@ -777,40 +914,46 @@ class BrakeBenchTests(unittest.TestCase):
 
         with patch.object(port, 'write', side_effect=write_then_activate):
             self.assertFalse(bench.deactivate_brake(activate_requested))
-        self.assertEqual(port.commands[2:], ['BRK ARM 5 2', 'BRK RELEASE', 'BRK STOP'])
+        self.assertEqual(port.commands[2:], ['BRK FEATURES', 'BRK ARM 5 2 1', 'BRK RELEASE', 'BRK STOP'])
 
     def test_pending_activate_stops_instead_of_renewing_release(self):
-        bench, port = self.connect(self.ARM, self.RELEASE, self.STOP)
+        bench, port = self.connect(self.FEATURES, self.ARM, self.RELEASE, self.STOP)
         activate_requested = Event()
         self.assertTrue(bench.deactivate_brake(activate_requested))
         activate_requested.set()
         self.assertIsNone(bench.keep_release(activate_requested))
-        self.assertEqual(port.commands[2:], ['BRK ARM 5 2', 'BRK RELEASE', 'BRK STOP'])
+        self.assertEqual(port.commands[2:], ['BRK FEATURES', 'BRK ARM 5 2 1', 'BRK RELEASE', 'BRK STOP'])
 
     def test_upper_switch_blocks_arm_without_starting_a_pulse(self):
-        bench, port = self.connect(('BRK ARM 5 2', 'BRK_BLOCKED,home_inhibit'), self.STOP)
+        bench, port = self.connect(self.FEATURES, ('BRK ARM 5 2 1', 'BRK_BLOCKED,home_inhibit'), self.STOP)
         self.assertFalse(bench.deactivate_brake())
-        self.assertEqual(port.commands[2:], ['BRK ARM 5 2', 'BRK STOP'])
+        self.assertEqual(port.commands[2:], ['BRK FEATURES', 'BRK ARM 5 2 1', 'BRK STOP'])
 
     def test_upper_switch_during_release_reports_both_outputs_low(self):
         _, status = self.status(upper=1)
-        bench, port = self.connect(self.ARM, self.RELEASE,
+        bench, port = self.connect(self.FEATURES, self.ARM, self.RELEASE,
                                    ('BRK KEEP', f'BRK_HOME_STOP,magnet=0,latch=0\r\n{status}'))
         self.assertTrue(bench.deactivate_brake())
         self.assertEqual(bench.keep_release(Event()), (1, False, False, False))
-        self.assertEqual(port.commands[2:], ['BRK ARM 5 2', 'BRK RELEASE', 'BRK KEEP'])
+        self.assertEqual(port.commands[2:], ['BRK FEATURES', 'BRK ARM 5 2 1', 'BRK RELEASE', 'BRK KEEP'])
 
     def test_bad_release_readback_attempts_stop(self):
-        bench, port = self.connect(self.ARM, ('BRK RELEASE', 'BRK_RELEASE,magnet=1,latch=0'), self.STOP)
+        bench, port = self.connect(self.FEATURES, self.ARM, ('BRK RELEASE', 'BRK_RELEASE,magnet=1,latch=0'), self.STOP)
         with self.assertRaisesRegex(OSError, 'Release test failed.*both brake outputs high'):
             bench.deactivate_brake()
-        self.assertEqual(port.commands[2:], ['BRK ARM 5 2', 'BRK RELEASE', 'BRK STOP'])
+        self.assertEqual(port.commands[2:], ['BRK FEATURES', 'BRK ARM 5 2 1', 'BRK RELEASE', 'BRK STOP'])
 
     def test_unconfirmed_stop_is_reported(self):
-        bench, _ = self.connect(self.ARM, ('BRK RELEASE', 'BRK_ERROR,pulse_unconfirmed'),
+        bench, _ = self.connect(self.FEATURES, self.ARM, ('BRK RELEASE', 'BRK_ERROR,pulse_unconfirmed'),
                                 ('BRK STOP', 'BRK_ERROR,outputs_low_unconfirmed'))
         with self.assertRaisesRegex(OSError, 'Stop could not be confirmed'):
             bench.deactivate_brake()
+
+    def test_direct_firmware_capability_check_prevents_legacy_release(self):
+        bench, port = self.connect(('BRK FEATURES', 'BRK_ERROR,unknown_command'))
+        with self.assertRaisesRegex(VerticalBrakeReleaseUnavailable, '100 ms isolated test'):
+            bench.deactivate_brake()
+        self.assertEqual(port.commands[2:], ['BRK FEATURES'])
 
     def test_old_firmware_is_rejected_before_enabling_pulse_controls(self):
         port = FakeBrakePort(self.STOP, ('BRK STATUS', 'BRK_STATUS,upper=0,simulated=0,magnet=0,latch=0,armed=0'))
@@ -930,14 +1073,55 @@ class WirelessLateralPwmBenchTests(unittest.TestCase):
     def test_reverse_rpm_uses_signed_counts_and_esp32_elapsed_time(self):
         delta = ','.join(map(str, (-612).to_bytes(3, 'little', signed=True)))
         bench, _ = self.connect(
-            self.step(2, '3 7 20 49', '1,11,22,33'),
-            self.step(3, f'4 {self.TOKEN}', '2,7,20,49'),
+            self.step(2, '3 4 20 49', '1,11,22,33'),
+            self.step(3, f'4 {self.TOKEN}', '2,4,20,49'),
             self.step(4, f'5 {self.TOKEN}', '3,7,50,1'),
             self.step(5, f'6 {self.TOKEN}', f'0,{delta}'),
         )
-        row, = bench.run_motor('2 L', 20, 305, self.stop_event(), 2400)
+        row, = bench.run_motor('1 R', 20, 305, self.stop_event(), 2400)
+        self.assertEqual(row['gpio'], 41)
         self.assertEqual((row['outcome'], row['encoder_delta'], row['encoder_window_ms']), ('complete', -612, 306))
         self.assertEqual((row['encoder_rpm'], row['enable_off']), (-50.0, '0'))
+
+    def test_powered_ramp_at_full_duty_uses_eight_second_hold_and_renews_the_link(self):
+        bench, _ = self.connect(
+            self.step(2, '3 49 100 8', '1,11,22,33'),
+            self.step(3, f'4 {self.TOKEN}', '2,49,100,8'),
+            self.step(4, f'9 {self.TOKEN}', '2,0,0,0'),
+            self.step(5, f'9 {self.TOKEN}', '3,7,176,54'),
+            self.step(6, f'6 {self.TOKEN}', '0,16,0,0'),
+        )
+        row, = bench.run_motor('1 L', 100, None, self.stop_event(), ramp=True)
+        self.assertEqual(row['gpio'], 1)
+        self.assertEqual((row['test'], row['outcome'], row['encoder_window_ms']), ('motor ramp', 'complete', 14000))
+        self.assertEqual(row['reported_duty_pct'], 100)
+        self.assertEqual((row['enable_on'], row['enable_off'], row['encoder_delta']), ('1', '0', 16))
+
+    def test_full_duty_requires_a_ramp_and_peaks_are_bounded(self):
+        bench, port = self.connect()
+        with self.assertRaisesRegex(ValueError, '10 to 50%'):
+            bench.run_motor('1 L', 100, 200, self.stop_event())
+        with self.assertRaisesRegex(ValueError, '10 to 100%'):
+            bench.run_motor('1 L', 101, None, self.stop_event(), ramp=True)
+        self.assertEqual(len(port.commands), 1)
+
+    def test_powered_commands_reject_the_unused_pwm_pair(self):
+        bench, port = self.connect()
+        for key, ramp in (('2 L', False), ('2 R', True)):
+            with self.subTest(key=key, ramp=ramp), self.assertRaisesRegex(ValueError, 'shared lateral drive'):
+                bench.run_motor(key, 20, 200, self.stop_event(), ramp=ramp)
+        self.assertEqual(len(port.commands), 1)
+
+    def test_powered_ramp_ends_on_a_missing_keepalive(self):
+        bench, port = self.connect(
+            self.step(2, '3 48 35 8', '1,11,22,33'),
+            self.step(3, f'4 {self.TOKEN}', '2,48,35,8'),
+            self.step(4, f'9 {self.TOKEN}', '0,0,0,0', 'max_rt,no_echo'),
+            self.step(5, '7 0 0 0', '0,7,0,0'),
+        )
+        row, = bench.run_motor('1 R', 35, None, self.stop_event(), ramp=True)
+        self.assertEqual((row['outcome'], row['idle_levels'], row['enable_off']), ('fail', '0/0/0/0', '0'))
+        self.assertFalse(port.closed)
 
     def test_lost_start_reply_sends_stop_and_leaves_start_unrepeated(self):
         bench, port = self.connect(
@@ -971,6 +1155,177 @@ class WirelessLateralPwmBenchTests(unittest.TestCase):
         row, = bench.run_outputs(('2 R',), self.stop_event(), duty=75)
         self.assertEqual((row['outcome'], row['burst_limit_ms'], row['enable_off']), ('pass', 500, 'unmapped'))
 
+    def test_connect_retries_only_the_missed_info_requests(self):
+        port = FakeBrakePort(
+            self.step(1, '1 0 0 0', '0,0,0,0', 'max_rt,no_echo'),
+            self.step(2, '1 0 0 0', '0,0,0,0', 'ack,no_echo'),
+            self.step(3, '1 0 0 0', '0,1,1,0', 'max_rt,echo'),
+        )
+        with patch('dashboard_transports.open_serial_port', return_value=port), \
+                patch.object(PwmBenchTransport, 'new_run', return_value=self.RUN):
+            bench = WirelessLateralPwmBenchTransport('COM5')
+        self.addCleanup(bench.close)
+        self.assertEqual(bench.enable, 'unmapped')
+        self.assertEqual(len(port.commands), 3)
+
+    def test_scope_ramp_includes_five_second_hold_and_reports_enable_low(self):
+        bench, _ = self.connect(
+            self.step(2, '3 24 50 5', '1,11,22,33'),
+            self.step(3, f'4 {self.TOKEN}', '2,24,50,5'),
+            self.step(4, f'5 {self.TOKEN}', '3,7,248,42'),
+        )
+        stop = self.stop_event()
+        row, = bench.run_scope_ramp('1 R', stop, duty=50)
+        stop.wait.assert_called_once_with(11.0)
+        self.assertEqual((row['test'], row['outcome'], row['reported_duty_pct']), ('scope ramp', 'pass', 50))
+        self.assertEqual((row['burst_limit_ms'], row['enable_on'], row['enable_off']), (11000, '0', '0'))
+
+    def test_scope_ramp_disable_requests_stop_without_another_start(self):
+        bench, port = self.connect(
+            self.step(2, '3 25 55 5', '1,11,22,33'),
+            self.step(3, f'4 {self.TOKEN}', '2,25,55,5'),
+            self.step(4, '7 0 0 0', '0,1,0,0'),
+            flags=1,
+        )
+        row, = bench.run_scope_ramp('1 L', self.stop_event(during_wait=True), duty=55)
+        self.assertEqual((row['outcome'], row['early_disable'], row['idle_levels']), ('stopped', True, '0/0/0/0'))
+        self.assertEqual([command.split()[3] for command in port.commands], ['1', '3', '4', '7'])
+
+    def test_scope_ramp_with_enable_raises_and_clears_the_mapped_pin(self):
+        bench, _ = self.connect(
+            self.step(2, '3 58 50 5', '1,11,22,33'),
+            self.step(3, f'4 {self.TOKEN}', '2,58,50,5'),
+            self.step(4, f'5 {self.TOKEN}', '3,7,248,42'),
+        )
+        stop = self.stop_event()
+        row, = bench.run_scope_ramp('2 R', stop, enable_high=True)
+        stop.wait.assert_called_once_with(11.0)
+        self.assertEqual((row['outcome'], row['enable_on'], row['enable_off']), ('pass', '1', '0'))
+
+    def test_ramp_with_enable_requires_the_mapping(self):
+        bench, port = self.connect(flags=1)
+        with self.assertRaisesRegex(ValueError, 'Confirm GPA3'):
+            bench.run_scope_ramp('1 R', self.stop_event(), enable_high=True)
+        self.assertEqual(len(port.commands), 1)
+
+    def test_ramp_restores_verified_gpa3_before_start_after_controller_restart(self):
+        bench, port = self.connect(
+            self.step(2, '3 56 50 5', '6,0,0,0'),
+            self.step(3, '2 3 0 0', '0,7,0,0'),
+            self.step(4, '3 56 50 5', '1,11,22,33'),
+            self.step(5, f'4 {self.TOKEN}', '2,56,50,5'),
+            self.step(6, f'5 {self.TOKEN}', '3,7,248,42'),
+        )
+        bench.enable = 'unmapped'  # The current controller state can clear after verification.
+        row, = bench.run_scope_ramp('1 R', self.stop_event(), enable_high=True)
+        self.assertEqual((row['outcome'], row['enable_on'], row['enable_off']), ('pass', '1', '0'))
+        self.assertEqual([command.split()[3] for command in port.commands], ['1', '3', '2', '3', '4', '5'])
+        self.assertFalse(port.closed)
+
+    def test_cancelled_ramp_retries_stop_after_missing_stm32_reply(self):
+        bench, port = self.connect(
+            self.step(2, '3 56 50 5', '1,11,22,33'),
+            self.step(3, f'4 {self.TOKEN}', '2,56,50,5'),
+            (f'M {self.RUN} 4 7 0 0 0', ''),
+            self.step(5, '7 0 0 0', '0,7,0,0'),
+        )
+        row, = bench.run_scope_ramp('1 R', self.stop_event(during_wait=True), enable_high=True)
+        self.assertEqual((row['outcome'], row['idle_levels'], row['enable_off']), ('stopped', '0/0/0/0', '0'))
+        self.assertFalse(port.closed)
+
+    def test_enable_test_checks_both_levels_without_starting_pwm(self):
+        bench, port = self.connect(
+            self.step(2, '8 1 0 0', '1,3,10,0'),
+            self.step(3, '7 0 0 0', '0,7,0,0'),
+        )
+        stop = self.stop_event(during_wait=True)
+        high = Event()
+        result = bench.run_enable_test(stop, high)
+        self.assertTrue(high.is_set())
+        stop.wait.assert_called_once_with(2.5)
+        self.assertIn('HIGH, then LOW', result)
+        self.assertEqual([command.split()[3] for command in port.commands], ['1', '8', '7'])
+
+    def test_enable_hold_stays_high_past_ten_seconds_until_low(self):
+        bench, _ = self.connect(
+            self.step(2, '8 1 0 0', '1,3,10,0'),
+            self.step(3, '8 2 0 0', '1,3,10,0'),
+            self.step(4, '8 2 0 0', '0,0,0,0', 'max_rt,no_echo'),
+            *(self.step(seq, '8 2 0 0', '1,3,10,0') for seq in range(5, 8)),
+            self.step(8, '7 0 0 0', '0,7,0,0'),
+        )
+        stop = self.stop_event()
+        stop.wait.side_effect = [False] * 5 + [True]
+        high = Event()
+        self.assertIn('HIGH, then LOW', bench.run_enable_test(stop, high))
+        self.assertTrue(high.is_set())
+        held_time = sum(call.args[0] for call in stop.wait.call_args_list[:-1])
+        self.assertGreater(held_time, 10)
+
+    def test_enable_hold_stops_after_missing_refresh_replies(self):
+        bench, port = self.connect(
+            self.step(2, '8 1 0 0', '1,3,10,0'),
+            *(self.step(seq, '8 2 0 0', '0,0,0,0', 'max_rt,no_echo') for seq in range(3, 7)),
+            self.step(7, '7 0 0 0', '0,7,0,0'),
+        )
+        with patch('dashboard_transports.time.monotonic', side_effect=(0, 2.5, 5, 7.5, 10)):
+            result = bench.run_enable_test(self.stop_event(), Event())
+        self.assertIn('stopped replying', result)
+        self.assertIn('GPA3 read back LOW', result)
+        self.assertEqual([command.split()[3:] for command in port.commands].count(['8', '1', '0', '0']), 1)
+
+    def test_set_enable_low_has_its_own_readback(self):
+        bench, _ = self.connect(self.step(2, '7 0 0 0', '0,7,0,0'))
+        self.assertEqual(bench.set_enable_low(), 'GPA3 and all four PWM outputs read back LOW.')
+
+    def test_enable_hold_can_remap_after_esp32_reset_without_reconnecting(self):
+        bench, port = self.connect(
+            self.step(2, '8 1 0 0', '6,0,0,0'),
+            self.step(3, '7 0 0 0', '0,1,0,0'),
+            self.step(4, '2 3 0 0', '0,7,0,0'),
+        )
+        high = Event()
+        with self.assertRaisesRegex(LateralEnableMappingLost, 'lost its GPA3 mapping'):
+            bench.run_enable_test(self.stop_event(), high)
+        self.assertFalse(high.is_set())
+        self.assertFalse(port.closed)
+        self.assertEqual(bench.enable, 'unmapped')
+        bench.confirm_enable_mapping()
+        self.assertEqual(bench.enable, '0')
+
+    def test_unconfirmed_low_does_not_turn_into_a_mapping_prompt(self):
+        bench, _ = self.connect(self.step(2, '7 0 0 0', '0,3,0,0'))
+        with self.assertRaisesRegex(ValueError, 'expected low PWM and enable state'):
+            bench.set_enable_low()
+        self.assertEqual(bench.enable, '0')
+
+    def test_enable_test_missed_high_reply_goes_directly_to_stop(self):
+        bench, port = self.connect(
+            self.step(2, '8 1 0 0', '0,0,0,0', 'max_rt,no_echo'),
+            self.step(3, '7 0 0 0', '0,7,0,0'),
+        )
+        stop = self.stop_event()
+        high = Event()
+        result = bench.run_enable_test(stop, high)
+        self.assertFalse(high.is_set())
+        stop.wait.assert_not_called()
+        self.assertIn('GPA3 read back LOW', result)
+        self.assertEqual([command.split()[3] for command in port.commands], ['1', '8', '7'])
+
+    def test_enable_test_requires_mapping_and_reports_old_firmware(self):
+        unmapped, port = self.connect(flags=1)
+        with self.assertRaisesRegex(ValueError, 'U4 pin 24'):
+            unmapped.run_enable_test(self.stop_event(), Event())
+        self.assertEqual(len(port.commands), 1)
+
+        old, _ = self.connect(
+            self.step(2, '8 1 0 0', '9,0,0,0'),
+            self.step(3, '7 0 0 0', '0,7,0,0'),
+        )
+        high = Event()
+        self.assertIn('build-lateral-enable-hold', old.run_enable_test(self.stop_event(), high))
+        self.assertFalse(high.is_set())
+
     def test_failed_idle_readback_keeps_stop_unconfirmed(self):
         bench, _ = self.connect(
             self.step(2, '3 0 20 200', '1,11,22,33'),
@@ -992,6 +1347,124 @@ class WirelessLateralPwmBenchTests(unittest.TestCase):
                 self.assertRaisesRegex(OSError, 'STM32.*build-wireless-lateral-pwm'):
             WirelessLateralPwmBenchTransport('COM5')
         self.assertTrue(old.closed)
+
+
+class WirelessLateralMotionTests(unittest.TestCase):
+    RUN = '01234567'
+
+    def step(self, seq, request, result, outcome='ack,echo'):
+        return (f'M {self.RUN} {seq} {request}', f'LAT_R,{self.RUN},{seq},{outcome},{result}')
+
+    def connect(self, *steps, version=2, timeout=0):
+        port = FakeBrakePort(self.step(1, '10 0 0 0', f'0,{version},7,{timeout}'),
+                             self.step(2, '11 160 15 0', '0,0,0,0'), *steps)
+        with patch('dashboard_transports.open_serial_port', return_value=port), \
+                patch.object(PwmBenchTransport, 'new_run', return_value=self.RUN):
+            motion = WirelessLateralMotionTransport('COM5')
+        self.addCleanup(motion.close)
+        motion.reference(-5, 1000.)
+        return motion
+
+    def test_move_reports_encoder_updates_from_zero_and_checks_stop(self):
+        motion = self.connect(self.step(3, '13 200 0 25', '2,251,255,255'),
+                              self.step(4, '14 0 0 0', '2,95,0,0'),
+                              self.step(5, '14 0 0 0', '3,195,0,0'),
+                              self.step(6, '7 0 0 0', '0,7,0,0'))
+        samples = []
+        stop = Mock(spec=Event, **{'is_set.return_value': False, 'wait.return_value': False})
+        result = motion.move(motion.move_payload(.2, .1), stop, samples.append)
+        self.assertIn('target reached', result)
+        self.assertEqual([sample.encoder.count for sample in samples], [0, 100, 200])
+        self.assertEqual(motion.link_loss_timeout_ms, 350)
+        stop.wait.assert_called_with(.075)
+
+    def test_fast_watchdog_schedules_renewals_from_send_time(self):
+        motion = self.connect(self.step(3, '13 200 0 25', '2,251,255,255'),
+                              self.step(4, '14 0 0 0', '2,95,0,0'),
+                              self.step(5, '14 0 0 0', '3,195,0,0'),
+                              self.step(6, '7 0 0 0', '0,7,0,0'), version=3, timeout=100)
+        stop = Mock(spec=Event, **{'is_set.return_value': False, 'wait.return_value': False})
+        with patch('dashboard_transports.time.monotonic', side_effect=[1., 1.03, 1.04, 1.09, 1.09]):
+            self.assertIn('target reached', motion.move(motion.move_payload(.2, .1), stop, Mock()))
+        self.assertEqual(motion.link_loss_timeout_ms, 100)
+        first, second = stop.wait.call_args_list
+        self.assertAlmostEqual(first.args[0], .010)
+        self.assertEqual(second.args[0], 0.)
+
+    def test_expired_fast_watchdog_requires_rearming(self):
+        motion = self.connect(self.step(3, '13 200 0 25', '2,251,255,255'),
+                              self.step(4, '14 0 0 0', '17,95,0,0'),
+                              self.step(5, '7 0 0 0', '0,7,0,0'), version=3, timeout=100)
+        monitor = WirelessMonitorTransport.__new__(WirelessMonitorTransport)
+        monitor.motion = motion
+        stop = Mock(spec=Event, **{'is_set.return_value': False, 'wait.return_value': False})
+        with self.assertRaisesRegex(ValueError, 'expired the link renewal'):
+            monitor.run_lateral_motion(.2, .1, stop, Mock(), relative=True)
+        self.assertIsNone(monitor.motion)
+
+    def test_released_jog_sends_stop_without_renewing(self):
+        motion = self.connect(self.step(3, '12 160 15 25', '2,251,255,255'),
+                              self.step(4, '7 0 0 0', '0,7,0,0'))
+        stop = Mock(spec=Event, **{'is_set.return_value': False, 'wait.return_value': True})
+        self.assertIn('stopped', motion.move(motion.move_payload(-4., .1), stop, Mock()))
+
+    def test_unacknowledged_motion_sends_stop_without_resending_start(self):
+        motion = self.connect(self.step(3, '13 200 0 25', '0,0,0,0', 'ack,no_echo'),
+                              self.step(4, '7 0 0 0', '0,7,0,0'))
+        with self.assertRaisesRegex(OSError, 'No ESP32 reply'):
+            motion.move(motion.move_payload(.2, .1), Event(), Mock())
+
+    def test_failed_enable_readback_reports_gpa3_and_stops(self):
+        motion = self.connect(self.step(3, '13 200 0 25', '16,0,0,0'),
+                              self.step(4, '7 0 0 0', '0,7,0,0'))
+        with self.assertRaisesRegex(ValueError, 'GPA3 did not read back HIGH'):
+            motion.move(motion.move_payload(.2, .1), Event(), Mock())
+
+    def test_ui_input_timeout_stops_the_controller_before_another_renewal(self):
+        motion = self.connect(self.step(3, '13 200 0 25', '2,251,255,255'),
+                              self.step(4, '7 0 0 0', '0,7,0,0'))
+        responsive = Mock(side_effect=[True, False])
+        stop = Mock(spec=Event, **{'is_set.return_value': False, 'wait.return_value': False})
+        with self.assertRaisesRegex(OSError, 'stopped processing input'):
+            motion.move(motion.move_payload(.2, .1), stop, Mock(), ui_responsive=responsive)
+
+    def test_limits_apply_in_both_directions(self):
+        motion = self.connect()
+        self.assertEqual(motion.move_payload(4., .1), (13, 160, 15, 25))
+        self.assertEqual(motion.move_payload(-4., .1), (12, 160, 15, 25))
+        for distance, speed in ((-4.01, .1), (4.01, .1), (.2, 0.), (.2, math.nan)):
+            with self.subTest(distance=distance, speed=speed), self.assertRaises(ValueError):
+                motion.move_payload(distance, speed)
+
+    def test_absolute_move_uses_the_distance_from_current_position(self):
+        motion = self.connect(self.step(3, '13 200 0 25', '3,75,20,0'),
+                              self.step(4, '7 0 0 0', '0,7,0,0'))
+        monitor = WirelessMonitorTransport.__new__(WirelessMonitorTransport)
+        monitor.motion = motion
+        monitor.lateral = Mock()
+        monitor.lateral.read_sample.return_value.raw_count = 4995
+        with self.assertRaisesRegex(ValueError, 'at most 4 m'):
+            monitor.run_lateral_motion(0., .1, Event(), Mock())
+        self.assertIs(monitor.motion, motion)
+        samples = []
+        monitor.run_lateral_motion(5.2, .1, Event(), samples.append)
+        self.assertEqual(samples[0].encoder.count, 5200)
+
+    def test_older_motion_firmware_is_rejected_before_arming(self):
+        port = FakeBrakePort(self.step(1, '10 0 0 0', '0,1,7,0'))
+        with patch('dashboard_transports.open_serial_port', return_value=port), \
+                patch.object(PwmBenchTransport, 'new_run', return_value=self.RUN):
+            with self.assertRaisesRegex(ValueError, 'Install the current wireless lateral motion firmware'):
+                WirelessLateralMotionTransport('COM5')
+        self.assertTrue(port.closed)
+
+    def test_fast_firmware_with_wrong_timeout_is_rejected_before_arming(self):
+        port = FakeBrakePort(self.step(1, '10 0 0 0', '0,3,7,125'))
+        with patch('dashboard_transports.open_serial_port', return_value=port), \
+                patch.object(PwmBenchTransport, 'new_run', return_value=self.RUN):
+            with self.assertRaisesRegex(ValueError, 'Install the current wireless lateral motion firmware'):
+                WirelessLateralMotionTransport('COM5')
+        self.assertTrue(port.closed)
 
 
 class WirelessEncoderBenchTests(unittest.TestCase):
@@ -1044,19 +1517,20 @@ class WirelessEncoderBenchTests(unittest.TestCase):
         self.assertEqual(port.commands[-2:], [stop, moved[0]])
 
     def test_vertical_distance_reads_between_brake_release_and_keep(self):
-        arm = f'B {self.RUN} 1 4 5 2 0'
-        release = f'B {self.RUN} 2 5 171 205 27'
-        keep = f'B {self.RUN} 3 6 171 205 27'
-        stop = f'B {self.RUN} 4 1 0 0 0'
+        arm = f'B {self.RUN} 2 4 5 2 1'
+        release = f'B {self.RUN} 3 5 171 205 27'
+        keep = f'B {self.RUN} 4 6 171 205 27'
+        stop = f'B {self.RUN} 5 1 0 0 0'
         moved = self.step(4, 2, 3, 94473)
         bench, port = self.connect(
             self.step(2, 2, 0, 1000),
             self.step(3, 3, 0, 1),
-            (arm, f'BRK_R,{self.RUN},1,ack,echo,0,171,205,27'),
-            (release, f'BRK_R,{self.RUN},2,ack,echo,0,12,0,0'),
+            (f'B {self.RUN} 1 7 0 0 0', f'BRK_R,{self.RUN},1,ack,echo,0,100,1,0'),
+            (arm, f'BRK_R,{self.RUN},2,ack,echo,0,171,205,27'),
+            (release, f'BRK_R,{self.RUN},3,ack,echo,0,12,0,0'),
             moved,
-            (keep, f'BRK_R,{self.RUN},3,ack,echo,0,4,220,5'),
-            (stop, f'BRK_R,{self.RUN},4,ack,echo,0,0,0,0'),
+            (keep, f'BRK_R,{self.RUN},4,ack,echo,0,4,220,5'),
+            (stop, f'BRK_R,{self.RUN},5,ack,echo,0,0,0,0'),
         )
         bench.zero_encoder('H')
         self.assertTrue(bench.deactivate_brake(Event()))
@@ -1067,10 +1541,35 @@ class WirelessEncoderBenchTests(unittest.TestCase):
 
     def test_vertical_release_requires_confirmed_firmware_capability(self):
         bench, port = self.connect(self.step(2, 3, 0x83), self.step(3, 2, 3, 100))
-        with self.assertRaisesRegex(VerticalBrakeReleaseUnavailable, 'build-wireless-vertical-brake'):
+        with self.assertRaisesRegex(VerticalBrakeReleaseUnavailable, 'build-wireless-brake-timeout'):
             bench.deactivate_brake(Event())
         self.assertEqual(bench.read_sample().encoder.count, 100)
         self.assertTrue(all(command.startswith('E ') for command in port.commands))
+
+    def test_wireless_fast_brake_test_arms_the_short_lease_and_observes_expiry(self):
+        run = self.RUN
+        bench, port = self.connect(
+            self.step(2, 3, 0, 1),
+            (f'B {run} 1 7 0 0 0', f'BRK_R,{run},1,ack,echo,0,100,1,0'),
+            (f'B {run} 2 4 5 2 1', f'BRK_R,{run},2,ack,echo,0,171,205,27'),
+            (f'B {run} 3 5 171 205 27', f'BRK_R,{run},3,ack,echo,0,12,0,0'),
+            (f'B {run} 4 6 171 205 27', f'BRK_R,{run},4,ack,echo,0,0,220,5'),
+        )
+        self.assertTrue(bench.deactivate_brake(Event()))
+        self.assertEqual(bench.keep_release(Event()), (0, False, False, False))
+        self.assertEqual(len(port.commands), 6)
+
+    def test_old_esp32_refuses_fast_test_before_sending_brake_outputs(self):
+        run = self.RUN
+        features = f'B {run} 1 7 0 0 0'
+        for reply in ('12,0,0,0', '0,100,0,0'):
+            bench, port = self.connect(
+                self.step(2, 3, 0, 1),
+                (features, f'BRK_R,{run},1,ack,echo,{reply}'),
+            )
+            with self.subTest(reply=reply), self.assertRaisesRegex(VerticalBrakeReleaseUnavailable, '100 ms isolated test'):
+                bench.deactivate_brake(Event())
+            self.assertEqual(port.commands, [self.step(1, 1)[0], self.step(2, 3, 0, 1)[0], features])
 
     def test_main_wireless_monitor_shares_the_serial_port_and_pauses_load_reads_during_release(self):
         run = self.RUN
@@ -1094,6 +1593,44 @@ class WirelessEncoderBenchTests(unittest.TestCase):
             encoder, load = monitor.read_monitor_sample(True)
             self.assertEqual((encoder.encoder.count, load.load_status), (94000, 'busy'))
         serial_open.assert_called_once()
+
+    def test_wireless_dashboard_reads_both_axes_and_pauses_lateral_for_brake_and_load_capture(self):
+        port = FakeBrakePort(
+            self.step(1, 1), self.step(2, 2, 1, 246),
+            self.step(1, 1, axis=1), self.step(2, 2, 2, 550, axis=1),
+            self.step(3, 2, 3, 560, axis=1),
+            self.step(3, 2, 1, 247), self.step(4, 2, 2, 1602, axis=1),
+            self.step(4, 2, 1, 248), self.step(5, 2, 1, 249),
+        )
+        with patch('dashboard_transports.open_serial_port', return_value=port) as serial_open, \
+                patch.object(PwmBenchTransport, 'new_run', return_value=self.RUN):
+            monitor = WirelessMonitorTransport('COM5')
+            self.addCleanup(monitor.close)
+            hoist, load, lateral = monitor.read_dashboard_sample(False, False)
+            self.assertEqual((hoist.encoder.count, load.load_status, lateral.encoder.count), (246, 'unverified', 550))
+            monitor.zero_encoder('L')
+            hoist, _, lateral = monitor.read_dashboard_sample(False, False)
+            self.assertEqual((hoist.encoder.count, lateral.encoder.count), (247, 1042))
+            _, _, lateral = monitor.read_dashboard_sample(False, True)
+            self.assertEqual((lateral.status, lateral.encoder), ('paused_load', None))
+            hoist, load, lateral = monitor.read_dashboard_sample(True, False)
+            self.assertEqual((hoist.encoder.count, load.load_status, lateral.status), (249, 'busy', 'paused_brake'))
+        serial_open.assert_called_once()
+
+    def test_missing_lateral_identity_keeps_wireless_hoist_live(self):
+        port = FakeBrakePort(
+            self.step(1, 1), self.step(2, 2, count=60),
+            self.step(1, 1, outcome='max_rt,no_echo', axis=1),
+            self.step(3, 2, count=61),
+        )
+        with patch('dashboard_transports.open_serial_port', return_value=port), \
+                patch.object(PwmBenchTransport, 'new_run', return_value=self.RUN):
+            monitor = WirelessMonitorTransport('COM5')
+            self.addCleanup(monitor.close)
+            for count in (60, 61):
+                hoist, _, lateral = monitor.read_dashboard_sample(False, False)
+                self.assertEqual((hoist.encoder.count, lateral.status), (count, 'reconnecting'))
+        self.assertFalse(port.closed)
 
     def test_missing_radio_sample_preserves_zero_origin(self):
         bench, _ = self.connect(
@@ -1213,12 +1750,13 @@ class WirelessBrakeBenchTests(unittest.TestCase):
         self.assertEqual(bench.status_at_connect, (0, False, False, False))
 
     def test_arm_token_is_required_for_release_and_keep(self):
-        bench, _ = self.connect(self.step(3, '4 5 2 0', '0,171,205,27'),
-                                self.step(4, '5 171 205 27', '0,12,0,0'),
-                                self.step(5, '6 171 205 27', '0,4,220,5'),
-                                self.step(6, '6 171 205 27', '0,1,220,5'),
-                                self.step(7, '3 1 0 0', '0,2,0,0'),
-                                self.step(8, '3 0 0 0', '0,0,0,0'))
+        bench, _ = self.connect(self.step(3, '7 0 0 0', '0,100,1,0'),
+                                self.step(4, '4 5 2 1', '0,171,205,27'),
+                                self.step(5, '5 171 205 27', '0,12,0,0'),
+                                self.step(6, '6 171 205 27', '0,4,220,5'),
+                                self.step(7, '6 171 205 27', '0,1,220,5'),
+                                self.step(8, '3 1 0 0', '0,2,0,0'),
+                                self.step(9, '3 0 0 0', '0,0,0,0'))
         self.assertEqual(bench.status_at_connect, (0, False, False, False))
         self.assertTrue(bench.deactivate_brake())
         self.assertEqual(bench.keep_release(Event()), (0, False, True, False))
@@ -1227,17 +1765,18 @@ class WirelessBrakeBenchTests(unittest.TestCase):
         self.assertFalse(bench.set_simulated_upper(False))
 
     def test_activate_waits_until_the_stm32_finishes_the_request(self):
-        bench, port = self.connect(self.step(3, '4 5 2 0', '0,171,205,27'),
-                                   self.step(4, '5 171 205 27', '0,12,0,0'),
-                                   self.step(5, '1 0 0 0', '0,0,0,0'))
+        bench, port = self.connect(self.step(3, '7 0 0 0', '0,100,1,0'),
+                                   self.step(4, '4 5 2 1', '0,171,205,27'),
+                                   self.step(5, '5 171 205 27', '0,12,0,0'),
+                                   self.step(6, '1 0 0 0', '0,0,0,0'))
         activate = Event()
         write = port.write
 
         def write_then_activate(data):
-            if data.endswith(b'5 1 0 0 0\n'):
+            if data.endswith(b'6 1 0 0 0\n'):
                 self.assertEqual(port.response.tell(), len(port.response.getvalue()))
             written = write(data)
-            if data.endswith(b'4 5 171 205 27\n'):
+            if data.endswith(b'5 5 171 205 27\n'):
                 activate.set()
             return written
 
@@ -1245,12 +1784,38 @@ class WirelessBrakeBenchTests(unittest.TestCase):
             self.assertFalse(bench.deactivate_brake(activate))
 
     def test_lost_release_reply_sends_stop_without_resending_release(self):
-        release = self.step(4, '5 171 205 27', '0,0,0,0', 'max_rt,no_echo')
-        stop = self.step(5, '1 0 0 0', '0,0,0,0')
-        bench, port = self.connect(self.step(3, '4 5 2 0', '0,171,205,27'), release, stop)
+        release = self.step(5, '5 171 205 27', '0,0,0,0', 'max_rt,no_echo')
+        stop = self.step(6, '1 0 0 0', '0,0,0,0')
+        bench, port = self.connect(self.step(3, '7 0 0 0', '0,100,1,0'),
+                                   self.step(4, '4 5 2 1', '0,171,205,27'), release, stop)
         with self.assertRaisesRegex(OSError, 'No wireless reply to BRK RELEASE'):
             bench.deactivate_brake()
         self.assertEqual(port.commands[-2:], [release[0], stop[0]])
+
+    def test_lost_keepalive_confirms_stop_on_same_port(self):
+        missed = self.step(6, '6 171 205 27', '0,0,0,0', 'ack,no_echo')
+        stop = self.step(7, '1 0 0 0', '0,0,0,0')
+        bench, port = self.connect(self.step(3, '7 0 0 0', '0,100,1,0'),
+                                   self.step(4, '4 5 2 1', '0,171,205,27'),
+                                   self.step(5, '5 171 205 27', '0,12,0,0'),
+                                   missed, stop, self.step(8, '2 0 0 0', '0,0,220,5'))
+        self.assertTrue(bench.deactivate_brake())
+        with self.assertRaisesRegex(BrakeReleaseInterrupted, 'BRK KEEP'):
+            bench.keep_release(Event())
+        self.assertEqual(port.commands[-2:], [missed[0], stop[0]])
+        self.assertEqual(bench.read_status(), (0, False, False, False))
+        self.assertFalse(port.closed)
+
+    def test_lost_keepalive_reports_unconfirmed_stop_if_both_replies_are_missing(self):
+        bench, _ = self.connect(self.step(3, '7 0 0 0', '0,100,1,0'),
+                                self.step(4, '4 5 2 1', '0,171,205,27'),
+                                self.step(5, '5 171 205 27', '0,12,0,0'),
+                                self.step(6, '6 171 205 27', '0,0,0,0', 'max_rt,no_echo'),
+                                self.step(7, '1 0 0 0', '0,0,0,0', 'max_rt,no_echo'))
+        self.assertTrue(bench.deactivate_brake())
+        with self.assertRaisesRegex(OSError, 'Brake stop could not be confirmed') as caught:
+            bench.keep_release(Event())
+        self.assertNotIsInstance(caught.exception, BrakeReleaseInterrupted)
 
     def test_status_ignores_replies_from_other_runs_and_sequences(self):
         command, fresh = self.step(3, '2 0 0 0', '0,1,220,5')

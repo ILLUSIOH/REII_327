@@ -11,8 +11,9 @@ from tkinter import ttk
 import uuid
 
 from sensor_measurements import (
-    CAPTURE_SAMPLES, HOIST_COUNTS_PER_M, HOIST_TRIAL_COUNTS, HOIST_TRIAL_DISTANCE_M,
-    LoadCellCalibration, hoist_distance_m, load_hx711_scale, save_hx711_scale,
+    CAPTURE_SAMPLES, HOIST_COUNTS_PER_M, HOIST_TRIAL_COUNTS, HOIST_TRIAL_DISTANCE_M, LATERAL_WHEEL_MM_PER_COUNT,
+    LateralTravelCalibration, LoadCellCalibration, hoist_distance_m, load_hx711_scale, load_lateral_scale,
+    save_hx711_scale, save_lateral_scale,
 )
 
 ENCODERS = (
@@ -43,15 +44,19 @@ VERTICAL_ENCODER_FIELDS = (
     *WIRELESS_ENCODER_SAMPLE_FIELDS, 'hoist_raw_count', 'hoist_count', 'hoist_a', 'hoist_b',
     'hoist_distance_m', 'hoist_counts_per_m',
 )
+LATERAL_TRAVEL_FIELDS = (
+    'lateral_distance_m', 'lateral_speed_mps', 'lateral_counts_per_m', 'lateral_reference_m', 'lateral_error_m',
+)
 WIRELESS_LATERAL_ENCODER_FIELDS = (
-    *WIRELESS_ENCODER_SAMPLE_FIELDS, 'lateral_raw_count', *LATERAL_ENCODER_FIELDS,
+    *WIRELESS_ENCODER_SAMPLE_FIELDS, 'lateral_raw_count', *LATERAL_ENCODER_FIELDS, *LATERAL_TRAVEL_FIELDS,
 )
 MONITOR_FIELDS = (
     *VERTICAL_ENCODER_FIELDS, 'device_us', 'load_status', 'raw_count', 'tare_count', 'counts_per_kg', 'mass_kg',
-    'expected_kg', 'error_kg', 'sample_count', 'span_counts',
+    'expected_kg', 'error_kg', 'sample_count', 'span_counts', 'lateral_received_us', 'lateral_status',
+    'lateral_raw_count', *LATERAL_ENCODER_FIELDS, *LATERAL_TRAVEL_FIELDS,
 )
 LOAD_STATUS = {
-    'unverified': 'Confirm PA4 and start the HX711.',
+    'unverified': 'Verify HX711 DOUT to U4 GPA4 (pin 25) and start the HX711.',
     'waiting': 'Waiting for HX711 conversion.',
     'busy': 'HX711 paused while the outputs are active.',
     'ok': 'HX711 sample received.',
@@ -61,10 +66,13 @@ LOAD_STATUS = {
     'no_reply': 'Wireless sample missed. Waiting for the ESP32.',
 }
 WIRELESS_ENCODER_STATUS = {
-    'ok': 'Live wireless sample. Count rate and RPM use PC receipt times.',
+    'ok': 'Live wireless sample.',
     'no_reply': 'Wireless sample missed. Waiting for the ESP32.',
     'unavailable': 'The selected ESP32 encoder counter is unavailable.',
     'out_of_range': 'The count exceeds the wireless range. Zero this encoder from Sensor bench over ESP32 USB.',
+    'paused_brake': 'Lateral sampling paused during the brake release test.',
+    'paused_load': 'Lateral sampling paused during load capture.',
+    'reconnecting': 'Waiting for the lateral encoder to reply.',
 }
 CAPTURE_SECONDS = 6
 LOAD_CAPTURE_STATES = ('ok', 'waiting', 'no_reply')
@@ -95,19 +103,25 @@ class LoadCapture:
 
 
 class SensorBenchPanel(ttk.Frame):
-    def __init__(self, parent, send, *, calibration_path=None):
-        super().__init__(parent, padding=18)
+    def __init__(self, parent, send, *, calibration_path=None, lateral_calibration_path=None, view='usb'):
+        monitor = view == 'monitor'
+        super().__init__(parent, padding=0 if monitor else 18)
         self.send = send
         self.calibration_path = calibration_path
+        self.lateral_calibration_path = lateral_calibration_path
         self.rows = deque(maxlen=100000)
         self.wireless_rows = {view: deque(maxlen=100000) for view in WIRELESS_ENCODER_AXES}
         self.port = None
-        self.view = 'usb'
+        self.view = view
         self.ready = False
         self.capture = None
         self.calibration = LoadCellCalibration()
         self.previous = {}
         self.hoist_zeroed = False
+        self.lateral_zeroed = False
+        self.lateral_trial_ready = False
+        self.lateral_dirty = False
+        self.lateral_calibration = LateralTravelCalibration()
         self.raw_window = deque(maxlen=CAPTURE_SAMPLES)
         self.last_valid_load = None
         self.waiting_since = None
@@ -115,8 +129,11 @@ class SensorBenchPanel(ttk.Frame):
         self.link = tk.StringVar(value=self.connection_prompt)
         self.status = tk.StringVar()
         self.heading = tk.StringVar(value='Load cell and encoder bench')
-        ttk.Label(self, textvariable=self.heading, style='Header.TLabel').grid(row=0, column=0, sticky='w')
-        ttk.Label(self, textvariable=self.link, style='Muted.TLabel', wraplength=880).grid(row=1, column=0, sticky='w', pady=(4, 10))
+        heading_label = ttk.Label(self, textvariable=self.heading, style='Header.TLabel')
+        heading_label.grid(row=0, column=0, sticky='w')
+        link_label = ttk.Label(self, textvariable=self.link, style='Muted.TLabel', wraplength=880)
+        link_label.grid(row=1, column=0, sticky='w', pady=(4, 10))
+        self.header_widgets = (heading_label, link_label)
 
         table = ttk.Frame(self)
         table.grid(row=2, column=0, sticky='w')
@@ -166,16 +183,23 @@ class SensorBenchPanel(ttk.Frame):
         self.build_vertical_panel()
         self.vertical_panel.grid_remove()
 
+        self.build_lateral_travel_panel()
         self.encoder_quality = tk.StringVar()
         self.encoder_caption = ttk.Label(self, textvariable=self.encoder_quality, wraplength=880)
         self.encoder_caption.grid(row=5, column=0, sticky='w', pady=(0, 8))
         self.encoder_caption.grid_remove()
         load_heading = ttk.Label(self, text='Load cell · HX711 Channel A', style='Header.TLabel')
         load_heading.grid(row=6, column=0, sticky='w')
-        wiring = ttk.Frame(self)
+        wiring = self.load_wiring = ttk.Frame(self)
         wiring.grid(row=7, column=0, sticky='w', pady=(4, 4))
+        self.monitor_zero = {}
+        if monitor:
+            for axis, name in (('H', 'hoist'), ('L', 'lateral')):
+                zero = ttk.Button(wiring, text=f'Zero {name}', command=lambda a=axis: send('zero', a))
+                zero.pack(side='left', padx=(0, 8))
+                self.monitor_zero[axis] = zero
         self.load_confirmed = tk.BooleanVar(value=False)
-        self.load_check = ttk.Checkbutton(wiring, text='J3 PA4 continuity to U4 pin 25 verified',
+        self.load_check = ttk.Checkbutton(wiring, text='DOUT → U4 GPA4 (pin 25) verified',
                                          variable=self.load_confirmed, command=self.update_controls)
         self.load_check.pack(side='left', padx=(0, 12))
         self.load_start = ttk.Button(wiring, text='Start HX711', command=lambda: send('load'))
@@ -186,8 +210,9 @@ class SensorBenchPanel(ttk.Frame):
 
         calibration = ttk.Frame(self)
         calibration.grid(row=9, column=0, sticky='w')
-        self.tare = ttk.Button(calibration, text='Tare empty', command=lambda:self.start_capture('tare'))
-        self.tare.pack(side='left', padx=(0, 14))
+        self.tare = ttk.Button(wiring if monitor else calibration, text='Tare empty',
+                               command=lambda: self.start_capture('tare'))
+        self.tare.pack(side='left', padx=(8, 0) if monitor else (0, 14))
         ttk.Label(calibration, text='Known mass (kg)').pack(side='left', padx=(0, 6))
         self.reference = tk.StringVar()
         ttk.Entry(calibration, textvariable=self.reference, width=9).pack(side='left', padx=(0, 8))
@@ -197,9 +222,40 @@ class SensorBenchPanel(ttk.Frame):
         self.verify.pack(side='left', padx=(0, 8))
         self.save_calibration_button = ttk.Button(calibration, text='Save calibration', command=self.save_calibration)
         self.save_calibration_button.pack(side='left')
-        self.load_widgets = (load_heading, wiring, load_readout, calibration)
-        ttk.Label(self, textvariable=self.status, wraplength=880).grid(row=10, column=0, sticky='w', pady=(9, 0))
+        self.load_widgets = (load_heading, load_readout, calibration)
+        ttk.Label(self, textvariable=self.status, wraplength=880).grid(
+            row=10, column=0, sticky='w', pady=(0, 0) if monitor else (9, 0))
+        self.set_view(view)
         self.update_controls()
+
+    def build_lateral_travel_panel(self):
+        panel = self.lateral_travel_panel = ttk.Frame(self)
+        panel.grid(row=4, column=0, sticky='w', pady=(0, 8))
+        ttk.Label(panel, text='Lateral encoder', style='Header.TLabel').grid(row=0, column=0, sticky='w', padx=(0, 12))
+        self.lateral_readout = tk.StringVar(value='Travel — m   |   Speed — m/s')
+        ttk.Label(panel, textvariable=self.lateral_readout).grid(row=0, column=1, sticky='w', padx=(0, 12))
+        self.lateral_quality = tk.StringVar()
+        ttk.Label(panel, textvariable=self.lateral_quality, style='Muted.TLabel', wraplength=680).grid(
+            row=0, column=2, sticky='w')
+
+        controls = ttk.Frame(panel)
+        controls.grid(row=1, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        ttk.Label(controls, text='Reference travel (m)').pack(side='left', padx=(0, 6))
+        self.lateral_reference = tk.StringVar()
+        ttk.Entry(controls, textvariable=self.lateral_reference, width=8).pack(side='left', padx=(0, 8))
+        self.lateral_add = ttk.Button(controls, text='Add distance trial',
+                                      command=lambda: self.request_lateral_capture('lateral_trial'))
+        self.lateral_add.pack(side='left', padx=(0, 8))
+        self.lateral_verify = ttk.Button(controls, text='Check distance',
+                                         command=lambda: self.request_lateral_capture('lateral_check'))
+        self.lateral_verify.pack(side='left', padx=(0, 8))
+        self.lateral_save = ttk.Button(controls, text='Save lateral calibration', command=self.save_lateral_calibration)
+        self.lateral_save.pack(side='left')
+        instructions = ttk.Label(
+            panel, text='Mark a measured 1 or 2 m path. Click Zero at the start and capture at the far mark.',
+            style='Muted.TLabel', wraplength=850)
+        instructions.grid(row=2, column=0, columnspan=3, sticky='w', pady=(5, 0))
+        self.lateral_travel_panel.grid_remove()
 
     def build_vertical_panel(self):
         panel = self.vertical_panel
@@ -224,17 +280,18 @@ class SensorBenchPanel(ttk.Frame):
         self.view = view
         self.heading.set({'usb': 'Load cell and encoder bench', 'load': 'Wireless load cell bench',
                           'vertical': 'Vertical encoder bench', 'lateral': 'Lateral encoder bench',
-                          'monitor': 'Hoist encoder and HX711'}[view])
+                          'monitor': 'Wireless sensors'}[view])
         self.link.set(self.connection_prompt)
-        wireless_encoder = view in WIRELESS_ENCODER_AXES
         groups = (
+            (self.header_widgets, view != 'monitor'),
             (self.encoder_widgets, view in ('usb', 'lateral')),
             (self.encoder_rows['L'], view in ('usb', 'lateral')),
             (self.encoder_rows['H'], view == 'usb'),
             (self.hoist_widgets, view == 'usb'),
-            ((self.vertical_panel,), view in ('vertical', 'monitor')),
-            (self.load_widgets, not wireless_encoder),
-            ((self.encoder_caption,), wireless_encoder or view == 'monitor'),
+            ((self.vertical_panel, self.encoder_caption), view == 'vertical'),
+            ((self.lateral_travel_panel,), view == 'lateral'),
+            ((self.load_wiring,), view in ('usb', 'load', 'monitor')),
+            (self.load_widgets, view in ('usb', 'load')),
         )
         for widgets, visible in groups:
             for widget in widgets:
@@ -259,6 +316,7 @@ class SensorBenchPanel(ttk.Frame):
         self._render_hoist_travel()
         self.load_confirmed.set(False)
         self.reset_load()
+        self.reset_lateral()
         for values in self.encoder_values.values():
             for value in values:
                 value.set('—')
@@ -280,13 +338,36 @@ class SensorBenchPanel(ttk.Frame):
         self.status.set(notice)
         self.load_text.set(LOAD_STATUS[self.load_quality])
 
+    def reset_lateral(self):
+        scale = None
+        if self.lateral_calibration_path is not None:
+            try:
+                scale = load_lateral_scale(self.lateral_calibration_path)
+            except (OSError, ValueError) as err:
+                if self.view in ('lateral', 'monitor'):
+                    self.status.set(f'Could not read the saved lateral calibration. {err}')
+        self.lateral_calibration = LateralTravelCalibration(scale)
+        self.lateral_zeroed = False
+        self.lateral_trial_ready = False
+        self.lateral_dirty = False
+        self.lateral_quality.set('')
+        self._render_lateral_readout(None, None)
+
     def update_controls(self, ready=None):
         if ready is not None:
             self.ready = ready
         for axis, button in self.encoder_zero.items():
             button.state(['!disabled' if self.ready and axis in self.previous else 'disabled'])
-        vertical_ready = self.ready and self.view in ('vertical', 'monitor')
+        for axis, button in self.monitor_zero.items():
+            button.state(['!disabled' if self.ready and axis in self.previous else 'disabled'])
+        vertical_ready = self.ready and self.view == 'vertical'
         self.vertical_zero.state(['!disabled' if vertical_ready and 'H' in self.previous else 'disabled'])
+        lateral_ready = self.ready and 'L' in self.previous
+        can_record = lateral_ready and self.view == 'lateral' and self.lateral_trial_ready
+        self.lateral_add.state(['!disabled' if can_record else 'disabled'])
+        self.lateral_verify.state(['!disabled' if can_record else 'disabled'])
+        can_save_lateral = self.ready and self.lateral_calibration_path is not None and self.lateral_dirty
+        self.lateral_save.state(['!disabled' if can_save_lateral else 'disabled'])
         load_ready = self.ready and self.view in ('usb', 'load', 'monitor')
         self.load_check.state(['!disabled' if load_ready and not self.capture else 'disabled'])
         start_allowed = load_ready and self.load_confirmed.get() and not self.capture
@@ -332,6 +413,66 @@ class SensorBenchPanel(ttk.Frame):
         self._append(event='save_calibration', tare_count=self.calibration.offset, counts_per_kg=scale)
         self.status.set(f'Saved {scale:.3f} counts/kg. Tare the unloaded cell after reconnecting.')
 
+    def request_lateral_capture(self, action):
+        self.update_controls()
+        button = self.lateral_add if action == 'lateral_trial' else self.lateral_verify
+        if button.instate(['disabled']):
+            return
+        try:
+            reference = float(self.lateral_reference.get())
+            if not math.isfinite(reference) or reference <= 0:
+                raise ValueError
+        except ValueError:
+            self.status.set('Enter the measured travel in metres.')
+            return
+        self.send(action, reference)
+
+    def finish_lateral_capture(self, sample, action, reference):
+        if not self.lateral_trial_ready:
+            return
+        if sample.encoder is None:
+            self.status.set(f'Hold at the end mark and retry. {WIRELESS_ENCODER_STATUS[sample.status]}')
+            return
+        counts = sample.encoder.count
+        error = None
+        if action == 'lateral_trial':
+            try:
+                self.lateral_calibration.add_trial(reference, counts)
+            except ValueError as err:
+                self.status.set(str(err))
+                return
+            self.lateral_dirty = True
+        distance = self.lateral_calibration.metres(counts)
+        if action == 'lateral_check':
+            if distance is None:
+                self.status.set('The check is outside the usable distance range.')
+                return
+            error = abs(distance) - reference
+            self.status.set(f'Reference {reference:g} m · measured {abs(distance):.3f} m · error {error:+.3f} m.')
+        else:
+            total = len(self.lateral_calibration.trials)
+            self.status.set(f'Trial {total} · {reference:g} m · {counts:+,} counts · '
+                            f'fit {self.lateral_calibration.scale:+,.2f} counts/m.')
+        self.lateral_trial_ready = False
+        self._append(event=action, received_us=sample.received_us, encoder_status=sample.status,
+                     lateral_count=counts, lateral_raw_count=sample.raw_count, lateral_reference_m=reference,
+                     lateral_counts_per_m=self.lateral_calibration.scale, lateral_error_m=error,
+                     lateral_distance_m=distance)
+
+    def save_lateral_calibration(self):
+        if self.lateral_save.instate(['disabled']):
+            return
+        try:
+            save_lateral_scale(self.lateral_calibration_path, self.lateral_calibration)
+        except (OSError, ValueError) as err:
+            self.status.set(f'Could not save the lateral calibration. {err}')
+            return
+        self.lateral_dirty = False
+        scale = self.lateral_calibration.scale
+        self._append(event='save_lateral_calibration', lateral_counts_per_m=scale)
+        self.status.set(f'Saved {scale:+,.2f} counts/m for Wireless dashboard. Set zero at the start of each run.')
+        self.update_controls()
+
     def _append(self, **fields):
         rows = self.wireless_rows.get(self.view, self.rows)
         rows.append(dict(time=datetime.now().astimezone().isoformat(timespec='milliseconds'),
@@ -347,9 +488,15 @@ class SensorBenchPanel(ttk.Frame):
                 self.hoist_distance.set('0.000')
             else:
                 self._render_hoist_travel()
+        elif self.view in ('lateral', 'monitor'):
+            self.lateral_zeroed = True
+            self.lateral_trial_ready = True
+            self.encoder_values['L'][1].set('0')
+            self._render_lateral_readout(self.lateral_calibration.metres(0), None)
         if self.view in WIRELESS_ENCODER_AXES or self.view == 'monitor':
             name = 'Hoist' if axis == 'H' else 'Lateral'
-            self.status.set(f'{name} bench zero set.')
+            follow_up = ' Move to the end mark to capture a trial.' if self.view == 'lateral' else ''
+            self.status.set(f'{name} zero set.{follow_up}')
         self._append(event='zero_lateral' if axis=='L' else 'zero_hoist')
 
     def counts_per_rev(self, axis):
@@ -407,7 +554,7 @@ class SensorBenchPanel(ttk.Frame):
             return {}
         previous = self.previous.get(axis)
         self.previous[axis] = (device_us, reading.count)
-        display[0].set(f'{reading.a} / {reading.b}')
+        display[0].set(f'{reading.a} / {reading.b}' if reading.a is not None and reading.b is not None else '—')
         display[1].set(str(reading.count))
         fields = {f'{key}_count': reading.count, f'{key}_a': reading.a, f'{key}_b': reading.b}
         if not show_speed:
@@ -448,7 +595,7 @@ class SensorBenchPanel(ttk.Frame):
             if self.waiting_since is None:
                 self.waiting_since = now
             elif now - self.waiting_since >= 1:
-                caption = 'HX711 still waiting. Check its power, common ground and PA4 DOUT.'
+                caption = 'HX711 still waiting. Check power, common ground and DOUT to U4 pin 25.'
         else:
             self.waiting_since = None
         self.load_text.set(caption)
@@ -462,11 +609,25 @@ class SensorBenchPanel(ttk.Frame):
         self._append(event='sample', **self._wireless_encoder_fields(self.view, sample))
         self.update_controls()
 
-    def render_monitor_sample(self, encoder, load):
+    def render_monitor_sample(self, encoder, load, lateral):
         fields = self._wireless_encoder_fields('vertical', encoder)
+        lateral_fields = self._wireless_encoder_fields('lateral', lateral)
+        fields.update(lateral_received_us=lateral_fields.pop('received_us'),
+                      lateral_status=lateral_fields.pop('encoder_status'), **lateral_fields)
         self.render_sample(load, **fields)
         mass = self.calibration.mass(load.raw_count) if load.load_status == 'ok' else None
-        return fields['hoist_distance_m'], mass
+        return fields['hoist_distance_m'], mass, fields['lateral_distance_m'], fields['lateral_speed_mps']
+
+    def render_motion_sample(self, sample):
+        fields = self._wireless_encoder_fields('lateral', sample)
+        self._append(event='motion_sample', lateral_received_us=fields.pop('received_us'),
+                     lateral_status=fields.pop('encoder_status'), **fields)
+        return fields['lateral_distance_m'], fields['lateral_speed_mps']
+
+    def _render_lateral_readout(self, distance, speed):
+        travel = f'{distance:+.3f}' if distance is not None else '—'
+        rate = f'{speed:+.3f}' if speed is not None else '—'
+        self.lateral_readout.set(f'Travel {travel} m   |   Speed {rate} m/s')
 
     def _wireless_encoder_fields(self, view, sample):
         axis, key = WIRELESS_ENCODER_AXES[view]
@@ -477,9 +638,23 @@ class SensorBenchPanel(ttk.Frame):
             distance = hoist_distance_m(sample.encoder.count) if sample.encoder and self.hoist_zeroed else None
             self.hoist_distance.set('—' if distance is None else f'{distance:.3f}')
             fields.update(hoist_distance_m=distance, hoist_counts_per_m=HOIST_COUNTS_PER_M)
+            self.encoder_quality.set(caption)
+        else:
+            if sample.status == 'reconnecting':
+                self.lateral_zeroed = False
+                self.lateral_trial_ready = False
+            distance = self.lateral_calibration.metres(sample.encoder.count) if sample.encoder and self.lateral_zeroed else None
+            speed = self.lateral_calibration.metres(fields.get('lateral_counts_per_s'))
+            scale = self.lateral_calibration.scale
+            fields.update(lateral_distance_m=distance, lateral_speed_mps=speed, lateral_counts_per_m=scale)
+            self._render_lateral_readout(distance, speed)
             if sample.status == 'ok':
-                caption = 'Live wireless sample.'
-        self.encoder_quality.set(caption)
+                if self.lateral_calibration.using_wheel_estimate:
+                    caption = f'Wheel estimate {LATERAL_WHEEL_MM_PER_COUNT:.6f} mm/count. Speed uses PC receipt times.'
+                else:
+                    saved = ' · unsaved' if self.lateral_dirty else ''
+                    caption = f'{scale:+,.2f} counts/m{saved}. Speed uses PC receipt times.'
+            self.lateral_quality.set(caption)
         return dict(fields, received_us=sample.received_us, encoder_status=sample.status)
 
     def _update_capture(self, sample, now):
@@ -518,14 +693,16 @@ class SensorBenchPanel(ttk.Frame):
             elif capture.action == 'calibration':
                 self.calibration.calibrate(capture.counts, capture.expected_kg)
                 levels = self.calibration.mass_levels
-                self.status.set(f'Calibration {self.calibration.scale:.3f} counts/kg from {levels} known mass '
+                self.status.set(f'Reference {capture.expected_kg:g} kg · mean raw {raw:+,.1f} counts · span {span:,} counts. '
+                                f'Fit {self.calibration.scale:,.3f} counts/kg from {levels} mass '
                                 f'{"level" if levels == 1 else "levels"}.')
             else:
                 measured = self.calibration.mass(raw)
                 if measured is None or not math.isfinite(measured-capture.expected_kg):
                     raise ValueError('The calibrated reading is outside the usable numeric range.')
                 error = measured - capture.expected_kg
-                self.status.set(f'Measured {measured:.4f} kg. Error {error:+.4f} kg.')
+                self.status.set(f'Reference {capture.expected_kg:g} kg · mean raw {raw:+,.1f} counts · '
+                                f'measured {measured:.4f} kg · error {error:+.4f} kg.')
             mass = self.calibration.mass(raw)
             self._append(event=capture.action, device_us=sample.device_us, load_status='ok', raw_count=raw,
                          tare_count=self.calibration.offset, counts_per_kg=self.calibration.scale, mass_kg=mass,

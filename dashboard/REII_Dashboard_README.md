@@ -1,8 +1,8 @@
 # REII crane dashboard - start here
 
-The dashboard starts in **Simulation**. **Wireless monitor** opens the main view with live hoist distance, HX711 calibration and brake signal controls over the STM32 radio bridge. Choose **Sensor bench** for both encoders and the HX711 or **Lateral PWM bench** for the four lateral outputs. Both use direct ESP32 USB. **PWM bench** uses the STM32 for the hoist radio test. **USB serial** runs the proposed `REII-DASH-1` crane protocol. Select a COM port and click **Connect**.
+The dashboard starts in **Simulation**. Choose **Wireless dashboard → COM5 → Connect** for hoist travel, calibrated lateral travel and speed, HX711 readings and brake signal controls over the STM32 radio bridge. **Sensor bench** and **USB lateral PWM bench** use direct ESP32 USB. **PWM bench** uses the STM32 for the hoist radio test. **USB serial** runs the proposed `REII-DASH-1` crane protocol.
 
-Choose **Vertical encoder bench** or **Lateral encoder bench** on the STM32 port (usually COM5) for a wireless encoder check. Both modes show A/B, signed counts and estimated RPM and export raw and zero-relative counts to CSV. The vertical bench also estimates nominal rope travel. [Vertical encoder setup](radio_bench/README.md#12-check-the-vertical-encoder-over-nrf24) · [Lateral encoder setup](radio_bench/README.md#13-check-the-lateral-encoder-over-nrf24)
+Choose **Vertical encoder bench** or **Lateral encoder bench** on the STM32 port (usually COM5) for a wireless encoder check. Both show A/B and signed counts. The vertical bench uses the measured hoist factor for rope travel. The lateral bench captures measured distance trials for travel and speed. Both export raw and zero-relative counts to CSV. [Vertical encoder setup](radio_bench/README.md#12-check-the-vertical-encoder-over-nrf24) · [Lateral encoder setup](radio_bench/README.md#13-check-the-lateral-encoder-over-nrf24)
 
 Choose **Wireless lateral PWM bench** on COM5 for short scope pulses or a one-motor direction check. Enter measured **Encoder counts/rev** to show average encoder-shaft RPM for a completed pulse. [Wireless lateral PWM procedure](radio_bench/README.md#14-test-lateral-pwm-and-motor-direction-over-nrf24)
 
@@ -36,15 +36,21 @@ The simulated moves take seconds rather than happening instantly. Homing itself 
 | Hoist only + MOVE | Checks a single vertical segment at the current rail position |
 | Lateral ZVD | Calculates three weights and delays from the hanging length at the start of each lateral stage and sends them with the local-controller move request |
 | HOME + Both, Trolley or Hoist | Homes the selected axis. Both homes the hoist first and waits for fresh confirmation before homing the trolley |
-| LEFT/RIGHT | Hold to jog laterally at the configured preset speed |
-| UP/DOWN | Hold to jog vertically at the configured preset speed |
+| Jog | Hold LEFT or RIGHT for lateral travel, or UP or DOWN for hoist travel. Release to stop |
+| Distance step | Enter metres, then press one direction once. The dashboard adds that signed distance to the current position and checks the single-axis route |
 | STOP, Space or Esc | Cancels the PC queue and requests a controlled stop; it is not the physical hardware emergency stop |
 | FAULT_RESET | Requests recovery after the fault source is cleared and stopping has completed. Movement begins with a fresh command |
 | Export CSV | Saves the retained command/event/telemetry log |
 
-Mouse release or moving the pointer off a direction button ends that jog request. Window focus loss also cancels held movement. Keyboard arrows work after clicking the course/trend area; arrows are deliberately left for editing while a text-entry or combo box has focus.
+The **Move to position** form takes absolute rail position and payload-height targets. **Distance step** moves by the entered distance using the selected axis's configured jog speed. Both movement modes require a valid home reference. In **Jog**, mouse release, pointer exit or window focus loss ends the held movement. Keyboard arrows work in both modes after clicking the course or trend area. Arrows edit the field when an entry or combo box has focus.
 
 JOG requests are renewed while held and have an independent lease at the simulated controller. ACTIVE messages do not renew that lease. The PC also checks a conservative configured clearance/stop reserve before renewing. Actual firmware must implement its own limits and expiry independently of the GUI.
+
+### Simulate the connection loss fault
+
+Enable **Connection loss fault (100 ms)** in **Simulation**, then use **Pause link** or **Simulate ESP32 power loss**. The model starts controlled deceleration and applies its brake-hold sequence when the interruption reaches 100 ms. Restoring the link or power leaves the fault latched. Wait for the model to stop and click **FAULT_RESET** before sending a fresh movement request.
+
+The power-loss test models an independent stop path. **Wireless dashboard** offers a separate 100 ms timing check on the isolated brake signals. A powered brake sequence needs a controlled stop and verified standstill from the drive. [Isolated wireless test](radio_bench/README.md#9-check-the-brake-signals-over-nrf24)
 
 ## 4. Try a fault and a link interruption
 
@@ -90,15 +96,15 @@ Use the PWM-capable STM32 and ESP32 bench firmware and disconnect the drive, mot
 
 Arm the scope, confirm the disconnected outputs in the dashboard and click **Run 20-pulse test**. The defaults are 50% duty on U, V and W. Each can be set to a whole percentage from 10 to 90. The button sends one request for a 20-pulse, 10 kHz burst. The ESP32 returns its pad measurements so the app can report the carrier, duty, pulse-count/period checks and return-to-low checks. **Export CSV** saves the carrier, requested and measured duty, check masks, radio outcome and timings. The scope verifies the physical waveform. [Detailed bench procedure](radio_bench/README.md#6-send-and-verify-pwm-commands-over-the-radio)
 
-The individual REII327 report shows the pin allocation and shared supplies for the bench wiring, encoders, HX711 and brake outputs. Group 8 report §§2.4 and 4.4 define the dashboard functionality and message flow.
+The pin allocation and shared supplies show the current bench wiring, the encoder and HX711 connections, and the proposed brake outputs. Group 8 report §§2.4 and 4.4 define the dashboard functionality and message flow.
 
 | Function | Schematic assignment |
 |---|---|
 | Hoist PWM bench | U at J7 IO1 / GPIO38, V at J7 IO2 / GPIO39, W at J7 IO3 / GPIO40. Probe against the shared logic ground at J4 lower GND. |
 | Lateral PWM and feedback | Motor 1 RPWM / LPWM at GPIO41 / GPIO1. Motor 2 RPWM / LPWM at GPIO42 / GPIO44. Lateral encoder A / B at GPIO4 / GPIO21. |
-| Hoist and load feedback | Hoist encoder green A to J7 IOA / GPIO18 and white B to J7 IOB / GPIO10. Verify the hoist encoder's 5 V rating and A/B levels before final wiring. HX711 uses J4 3V, clock from J7 TXD / GPIO43 and DOUT to J3 printed PA4, expected U4 GPA4. Display these channels as unavailable when the hardware is absent. |
+| Hoist and load feedback | Hoist encoder green A to J7 IOA / GPIO18 and white B to J7 IOB / GPIO10. Verify the hoist encoder's 5 V rating and A/B levels before final wiring. HX711 uses J4 3V, clock from J7 TXD / GPIO43 and DOUT to the J3 pad connected to U4 GPA4 (pin 25). Display these channels as unavailable when the hardware is absent. |
 | Bench power and ground | USB-C powers the ESP32. Buck OUT+ supplies both encoders and both BTS7960 logic VCC pins. Buck OUT- joins the shared logic ground bus, which connects to J4 lower GND on wire 39. Leave J4 5V open. See page 4 of the pin map. |
-| Current and brake | J6 AN0 is the ADS1220 analog test input. Amps require a calibrated current-sense chain. Proposed active-high brake requests use J3 printed PA5 (wire 14) for the magnet and PA2 (wire 42) for the timed latch motor. Verify each pad by continuity. Powered control requires firmware support, an independent motor cutoff and a verified brake interlock. |
+| Current and brake | J6 AN0 is the ADS1220 analog test input. Amps require a calibrated current-sense chain. Verify the J3 magnet request pad to U4 GPA5 (pin 26) and the timed latch request pad to U4 GPA2 (pin 23). Powered control requires firmware support, an independent motor cutoff and a verified brake interlock. |
 
 ## 8. Connect the crane protocol after firmware integration
 
@@ -110,14 +116,14 @@ Timed PWM, position tracking, the link watchdog, drive/brake protection and stop
 
 Unplug the IBT-2 signal leads and keep motor power off for the scope checks. Use the ESP32's native USB port with the new `build-sensors` firmware. Close the ESP-IDF monitor with **Ctrl+]** before connecting. [Flash instructions](radio_bench/README.md#load-the-combined-bench-build)
 
-1. Open **START_DASHBOARD.bat**. Select **Lateral PWM bench**, choose **COM9** (the previously verified ESP32 port) and click **Connect**.
+1. Open **START_DASHBOARD.bat**. Select **USB lateral PWM bench**, choose **COM9** (the previously verified ESP32 port) and click **Connect**.
 2. Clip the probe ground to **J4 lower GND** and probe the selected J7 pin. Tick the disconnected-drivers checkbox. Use **Run selected** for one pin or **Run all four** to check each output in sequence. Set **Scope duty (%)** from 10 to 90.
 3. The dashboard checks that outputs block while disabled, starts the selected 10 kHz burst and disables it after about two seconds. It verifies all four pins are low and a fresh start request is blocked. **Disable [Esc]** interrupts a run.
 4. Use **Export CSV** to save the result for each attempted output. The table and CSV record the ESP32's reported PWM settings, disable readback and command checks. Measure the waveform at the pin with the scope.
 
-After confirming continuity from **J3 PA3 to U4 pin 24** with power removed, tick the disconnected-drivers box and click **Confirm PA3 → U4 pin 24**. On a scope run verify the enable readback and the downstream hardware STOP. [Enable wiring and manual checks](radio_bench/README.md#check-the-four-lateral-pwm-outputs-and-enable)
+After confirming continuity from the J3 enable pad to **U4 GPA3 (pin 24)** with power removed, tick the disconnected-drivers box and click **Confirm GPA3 (U4 pin 24)**. On a scope run verify the enable readback and the downstream hardware STOP. [Enable wiring and manual checks](radio_bench/README.md#check-the-four-lateral-pwm-outputs-and-enable)
 
-For a powered test, secure one unloaded motor and use a current-limited supply and verified physical STOP. Select its input and confirm the powered setup, then click **Pulse selected motor**. The default is 20% for 200 ms. The firmware caps the pulse at 500 ms and the duty at 50%. The result shows PA3 and PWM idle readback and the change from the lateral encoder during the pulse. [Powered motor bench steps](radio_bench/README.md#check-a-powered-motor-on-the-bench)
+For a powered test, secure and unload the connected motors and use a current-limited supply and verified physical STOP. Select **Motor 1 RPWM** for forward or **Motor 1 LPWM** for reverse. Both directions use the shared GPA3 enable. Confirm the powered setup and click **Pulse lateral drive**. The default is 20% for 200 ms. The firmware caps the short pulse at 500 ms and 50% duty. The result shows GPA3 and PWM idle readback and the lateral encoder change during the pulse. [Powered motor bench steps](radio_bench/README.md#check-a-powered-motor-on-the-bench)
 
 ## 10. Check the load cell and encoders
 
@@ -125,15 +131,24 @@ Choose **Sensor bench** on the ESP32 USB port. Zero each encoder independently a
 
 The **Hoist pulley** section starts at 50 mm. Enter measured Hoist counts/rev and use one full pulley turn to confirm how the 107:20 ratio is oriented. Select it in **Encoder : pulley turns**, then zero the hoist at the bench reference to display nominal rope travel and record it in the CSV. [Hoist geometry check](radio_bench/README.md#convert-hoist-counts-to-nominal-rope-travel)
 
-For the HX711, confirm **J3 PA4 to U4 pin 25** with the board unpowered. Use **Start HX711**, **Tare empty**, then **Add known mass** at several loads. Use **Check known mass** with a separate mass and **Save calibration** to retain the factor for this assembly. The CSV includes raw counts, calibrated mass and the comparison error. [Wiring and full sensor procedure](radio_bench/README.md#10-check-both-encoders-and-the-load-cell)
+For wireless calibration, choose **Wireless load cell bench → COM5 → Connect**. With the board unpowered, check the HX711 DOUT connection to **U4 GPA4 (pin 25)**. Use **Start HX711**, **Tare empty**, then **Add known mass** at several settled loads. Each capture displays the reference mass and mean raw counts. Use **Check known mass** with a separate mass and **Save calibration** to retain the factor for this assembly. The CSV records the mean raw counts, count spread, calibrated mass and check error. [Wiring and full sensor procedure](radio_bench/README.md#10-check-both-encoders-and-the-load-cell)
 
-### Use both measurements and brake controls from the main view
+### Use the wireless dashboard
 
-1. Select **Wireless monitor → COM5 → Connect**. In **Sensors**, click **Zero** at the desired travel reference. The main **Hoist travel from zero** card uses 46,736.65 counts/m. **Payload height** requires a separate floor reference.
-2. In **Sensors**, verify PA4 and start the HX711. Tare it unloaded. If you have a saved factor for this assembly, the main **Load** card uses it after tare. Otherwise, capture several known masses and save the fitted factor. Tare, calibration and check each collect twelve valid conversions. [Load calibration procedure](radio_bench/README.md#calibrate-and-save-the-hx711-factor)
-3. With the brake and drive power isolated and their signal leads unplugged, confirm the brake checkbox to use **Deactivate brake (test)**. Use **Activate brake** to clear the release requests. The ESP32 `build-wireless-vertical-brake` image supports distance updates during release. HX711 sampling resumes when the release ends. [ESP32 image procedure](radio_bench/README.md#12-check-the-vertical-encoder-over-nrf24)
+1. Select **Wireless dashboard → COM5 → Connect**. Click **Zero hoist** at the hoist reference point. **Hoist travel from zero** uses 46,736.65 counts/m. **Payload height** requires a separate floor reference.
+2. Click **Zero lateral** at the starting mark. The main cards use **0.486947 mm/count** for signed lateral travel and velocity. This estimate uses a 60 mm wheel, 360 counts per wheel turn and a 7% travel allowance. A saved measurement from **Lateral encoder bench** takes precedence. [Measure lateral travel](radio_bench/README.md#measure-lateral-travel-and-speed)
+3. Tick the DOUT verification checkbox, then click **Start HX711** and **Tare empty** to use the saved counts-per-kilogram factor. Use **Wireless load cell bench** to capture and check reference masses. Tare, calibration and check each collect twelve valid conversions. [Load calibration procedure](radio_bench/README.md#calibrate-and-save-the-hx711-factor)
+4. For a scope test with brake and drive power isolated and their signal leads unplugged, confirm isolation and select **100 ms radio-loss test**. **Deactivate brake (test)** starts the isolated signal test with the matching ESP32 build. **Activate brake (test)** clears the release signals. Sensor polling pauses during the test. [Brake signal procedure](radio_bench/README.md#9-check-the-brake-signals-over-nrf24)
 
-Motion commands are disabled in **Wireless monitor**. Simulation provides the main brake commands and uses the same distance and load conversions with modeled counts. The USB crane controller can expose manual brake commands by advertising support in the handshake. [Crane protocol](PROTOCOL.md#brake)
+### Wireless lateral movement
+
+The main dashboard supports version 2 (`build-wireless-lateral-motion`, 350 ms watchdog) and version 3 (`build-wireless-lateral-100ms`, 100 ms bench candidate). The STM32 forwards the existing `M` command frames. Verify the drive direction, encoder direction, local stop and stopping clearance before powered travel. The wheel factor is an estimate until measured on the rail.
+
+1. Click **Zero lateral** at the reference position, then click **Enable transmission-loss protection**. The dashboard checks the ESP32 motion firmware and the controller confirms idle outputs before arming the lateral controls. The dashboard shows the watchdog time for the detected firmware. **Disable lateral** disarms the controls.
+2. **MOVE** accepts a target in metres from that zero and a trolley speed. **HOME** returns to zero. With **Distance step** selected, Left and Right move by the requested step from the current position. Each command can travel up to 4 m by the encoder from where it starts.
+3. In **Jog**, hold Right for forward or Left for reverse. Releasing the button or key, or leaving the window during jog, requests a stop. **STOP** or **Esc** stops a move or jog. The ESP32 clears PWM and GPA3 on completion, count faults or a link timeout. Version 3 disarms the motion session after the watchdog expires and requires a fresh arm.
+
+**Enable vertical (demo)** remains a display control. Hoist movement requires a hoist drive interface. The load and hoist readings pause while the lateral controller owns the radio session. [Lateral motion protocol](radio_bench/README.md#wireless-lateral-motion-commands)
 
 ## 11. Logs and testing
 
@@ -145,4 +160,4 @@ Run:
 ..\tools\python\python.exe -B .\dashboard_tests.py
 ```
 
-Run the PC and simulator checks using the commands in the [repository README](../README.md#reproduce-the-software-checks). The individual REII327 report describes the corresponding bench evidence.
+The individual REII327 report records the PC, simulator and radio bench verification results.

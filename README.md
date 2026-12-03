@@ -17,6 +17,12 @@ py -3 .\dashboard\reii_dashboard.py
 
 [Dashboard operating guide](dashboard/REII_Dashboard_README.md)
 
+## Wireless dashboard
+
+Select **Wireless dashboard** for the STM32 and nRF24 bench link. The encoder, lateral PWM and brake bench modes support the separate demonstration checks. Simulation runs without connected hardware.
+
+The ESP32-S3 project builds the version 3 **100 ms lateral watchdog candidate**. The dashboard also supports the earlier version 2 firmware with its 350 ms watchdog. Physical timing and powered stopping for version 3 still require verification. [Wireless motion setup](dashboard/REII_Dashboard_README.md#wireless-lateral-movement)
+
 ## Find the source
 
 | Area | Files |

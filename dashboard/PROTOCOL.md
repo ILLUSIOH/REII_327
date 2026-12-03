@@ -97,7 +97,7 @@ Advertise `manual_brake:true` in HELLO_ACK when the controller supports explicit
 {"type":"BRAKE","protocol":"REII-DASH-1","session":"...","seq":8,"command_id":16,"request":"release"}
 ```
 
-Hold cancels pending motion and requests the controller's controlled stop and brake-hold sequence. Complete the request after that sequence. Release requires an idle, fault-free controller and the controller's local release interlocks. STOP, a fault, a session change or communication timeout cancels a manual release. Publish the requested state in `brake_requested`. The simulation implements these requests. **Wireless monitor** uses the separate isolated bench protocol.
+Hold cancels pending motion and requests the controller's controlled stop and brake-hold sequence. Complete the request after that sequence. Release requires an idle, fault-free controller and the controller's local release interlocks. STOP, a fault, a session change or communication timeout cancels a manual release. Publish the requested state in `brake_requested`. The simulation implements these requests. **Wireless dashboard** uses the separate isolated bench protocol.
 
 ## COMMAND_STATUS (ESP32 to PC)
 

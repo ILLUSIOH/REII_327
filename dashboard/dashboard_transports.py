@@ -19,6 +19,7 @@ LATERAL_OUTPUTS = {
     '2 R': ('Motor 2 RPWM', 'J7 IO5', 42),
     '2 L': ('Motor 2 LPWM', 'J7 RXD', 44),
 }
+LATERAL_DRIVE_DIRECTIONS = {'1 R': 'forward', '1 L': 'reverse'}
 LATERAL_FIELDS = (
     'run_id', 'test', 'requested_outputs', 'output', 'pin', 'gpio', 'blocked_before', 'reported_hz', 'reported_duty_pct',
     'burst_limit_ms', 'active_reply', 'early_disable', 'idle_levels', 'blocked_after',
@@ -26,8 +27,17 @@ LATERAL_FIELDS = (
     'transport', 'encoder_window_ms', 'encoder_counts_per_rev', 'encoder_rpm',
 )
 LATERAL_MOTOR_DUTY = range(10, 51)
+LATERAL_MOTOR_RAMP_DUTY = range(10, 101)
 LATERAL_MOTOR_DURATION_MS = range(100, 501)
 LATERAL_WIRELESS_SCOPE_MS = 500
+LATERAL_SCOPE_RAMP_MS = 3000
+LATERAL_SCOPE_HOLD_SECONDS = 5
+LATERAL_MOTOR_RAMP_HOLD_SECONDS = 8
+LATERAL_MOTOR_RAMP_MS = 2 * LATERAL_SCOPE_RAMP_MS + 1000 * LATERAL_MOTOR_RAMP_HOLD_SECONDS
+WIRELESS_LATERAL_MOVE_LIMIT_M = 4.0
+SIM_CONNECTION_LOSS_S = .100
+BRAKE_FAST_TEST_MS = 100
+BRAKE_TEST_FEATURES = f'BRK_FEATURES,lease_ms={BRAKE_FAST_TEST_MS},isolated=1'
 
 
 def _lateral_test_row(key, run_id, test, transport, count=1):
@@ -145,8 +155,8 @@ class PwmBenchTransport:
 
 class EncoderBenchSample(NamedTuple):
     count: int
-    a: int
-    b: int
+    a: int | None
+    b: int | None
 
 
 class SensorBenchSample(NamedTuple):
@@ -242,6 +252,7 @@ class SensorBenchTransport(_UsbBenchConsole):
 
 class _WirelessBenchTransport(_UsbBenchConsole):
     _INFO = 1
+    _INFO_ATTEMPTS = 1
     _DEFAULT_ARG = 0
 
     def __init__(self, port, *, shared_serial=None):
@@ -250,7 +261,11 @@ class _WirelessBenchTransport(_UsbBenchConsole):
         self.seq = 0
         try:
             self.serial.reset_input_buffer()
-            self._check_info(self._request(self._INFO))
+            for attempt in range(self._INFO_ATTEMPTS):
+                reply = self._request(self._INFO, allow_missed=attempt < self._INFO_ATTEMPTS - 1)
+                if reply is not None:
+                    self._check_info(reply)
+                    break
         except (OSError, ValueError):
             self.close()
             raise
@@ -314,7 +329,7 @@ class WirelessLoadBenchTransport(_WirelessBenchTransport):
         self.started = False
         result = self._request(self._START, 4)
         if result != (0, 4, 0, 0):
-            raise ValueError('ESP32 could not start the HX711. Check PA4 mapping and GPIO43 clock.')
+            raise ValueError('ESP32 could not start the HX711. Check DOUT to U4 GPA4 (pin 25) and GPIO43 clock.')
         self.started = True
 
     def read_sample(self):
@@ -330,7 +345,7 @@ class WirelessLoadBenchTransport(_WirelessBenchTransport):
         raw = None
         if status in ('ok', 'saturated'):
             if not self.started:
-                raise ValueError('Confirm PA4 and start the HX711 before accepting load samples.')
+                raise ValueError('Confirm HX711 DOUT to U4 GPA4 (pin 25) and start it before accepting load samples.')
             raw = int.from_bytes(bytes(data), 'little', signed=True)
             if (status == 'saturated') != (raw in (-8388608, 8388607)):
                 raise ValueError('Inconsistent HX711 saturation status.')
@@ -354,8 +369,8 @@ class _WirelessEncoderBenchTransport(_WirelessBenchTransport):
     _STM32_BUILD = 'build-wireless-encoder'
     _READ = 2
 
-    def __init__(self, port):
-        super().__init__(port)
+    def __init__(self, port, *, shared_serial=None):
+        super().__init__(port, shared_serial=shared_serial)
         self.zero_origin = 0
 
     def read_sample(self):
@@ -403,7 +418,7 @@ class WirelessVerticalEncoderBenchTransport(_WirelessEncoderBenchTransport):
     def deactivate_brake(self, activate_requested=None):
         if self._request(self._FEATURES, allow_missed=True) != (0, 1, 0, 0):
             raise VerticalBrakeReleaseUnavailable(
-                'ESP32 did not confirm release with live distance. Load build-wireless-vertical-brake.')
+                'ESP32 did not confirm the brake test protocol. Load build-wireless-brake-timeout.')
         return self._brake.deactivate_brake(activate_requested)
 
     def keep_release(self, activate_requested):
@@ -420,11 +435,14 @@ class WirelessLateralEncoderBenchTransport(_WirelessEncoderBenchTransport):
 
 
 class WirelessMonitorTransport(WirelessVerticalEncoderBenchTransport):
-    """Read the existing hoist and load bench protocols on one STM32 port."""
+    """Share the STM32 serial port between sensors, brake tests and lateral motion."""
 
     def __init__(self, port):
         super().__init__(port)
         self.load = None
+        self.lateral = None
+        self.motion = None
+        self.retry_lateral_at = 0.0
 
     def enable_load(self):
         self.load = WirelessLoadBenchTransport(self.port, shared_serial=self.serial)
@@ -438,9 +456,79 @@ class WirelessMonitorTransport(WirelessVerticalEncoderBenchTransport):
             load = self.load.read_sample()
         return encoder, load
 
+    def read_dashboard_sample(self, release_active, capturing_load):
+        hoist, load = self.read_monitor_sample(release_active)
+        if release_active or capturing_load:
+            status = 'paused_brake' if release_active else 'paused_load'
+            lateral = WirelessEncoderReading(status, None, None, None)
+        else:
+            lateral = self._read_lateral_sample()
+        return hoist, load, lateral
+
+    def _read_lateral_sample(self):
+        try:
+            if self.lateral is None and time.monotonic() >= self.retry_lateral_at:
+                self.lateral = WirelessLateralEncoderBenchTransport(self.port, shared_serial=self.serial)
+            if self.lateral is not None:
+                return self.lateral.read_sample()
+        except (OSError, ValueError):
+            # An optional lateral link failure must not take down the other controls.
+            self.lateral = None
+            self.motion = None
+            self.retry_lateral_at = time.monotonic() + 2.0
+        return WirelessEncoderReading('reconnecting', None, None, None)
+
+    def zero_encoder(self, axis):
+        if axis == 'L':
+            if self.lateral is None:
+                raise ValueError('Wait for a live lateral sample before zeroing.')
+            self.disable_lateral_motion()
+            self.lateral.zero_encoder(axis)
+        else:
+            super().zero_encoder(axis)
+
+    def enable_lateral_motion(self, scale):
+        if self.lateral is None or self.lateral.read_sample().raw_count is None:
+            raise ValueError('Wait for a live lateral encoder reading.')
+        motion = WirelessLateralMotionTransport(self.port, shared_serial=self.serial)
+        motion.reference(self.lateral.zero_origin, scale)
+        self.motion = motion
+
+    def disable_lateral_motion(self):
+        motion, self.motion = self.motion, None
+        if motion is not None:
+            motion.stop()
+
+    def stop_lateral_motion(self):
+        if self.motion is not None:
+            try:
+                self.motion.stop()
+            except (OSError, ValueError):
+                self.motion = None
+                raise
+
+    def run_lateral_motion(self, target_m, speed_mps, stop, report, *, relative=False, ui_responsive=None):
+        if self.motion is None:
+            raise ValueError('Enable lateral motion first.')
+        if not relative:
+            sample = self.lateral.read_sample()
+            if sample.raw_count is None:
+                raise ValueError('Wait for a fresh lateral encoder reading before moving to a position.')
+            target_m -= (sample.raw_count - self.motion.origin) / self.motion.scale
+        command = self.motion.move_payload(target_m, speed_mps)
+        try:
+            return self.motion.move(command, stop, report, ui_responsive=ui_responsive)
+        except (OSError, ValueError):
+            self.motion = None
+            raise
+
 
 class LateralBenchStopped(Exception):
     """The operator pressed Disable during a lateral bench run."""
+
+
+class LateralEnableMappingLost(ValueError):
+    """The ESP32 reports idle PWM and has lost its enable mapping."""
 
 
 class LateralPwmBenchTransport(_UsbBenchConsole):
@@ -580,7 +668,9 @@ class LateralPwmBenchTransport(_UsbBenchConsole):
     def run_motor(self, key, duty, duration_ms, stop):
         if self.enable != '0':
             raise ValueError('Verify and configure the PA3 enable before a motor test.')
-        if (key not in LATERAL_OUTPUTS or type(duty) is not int or duty not in LATERAL_MOTOR_DUTY
+        if key not in LATERAL_DRIVE_DIRECTIONS:
+            raise ValueError('Select Motor 1 RPWM or Motor 1 LPWM for the shared lateral drive.')
+        if (type(duty) is not int or duty not in LATERAL_MOTOR_DUTY
                 or type(duration_ms) is not int or duration_ms not in LATERAL_MOTOR_DURATION_MS):
             raise ValueError('Select one output. Use 10–50% duty and 100–500 ms.')
         row = _lateral_test_row(key, uuid.uuid4().hex[:8], 'motor', 'USB')
@@ -613,14 +703,17 @@ class LateralPwmBenchTransport(_UsbBenchConsole):
 
 
 class WirelessLateralPwmBenchTransport(_WirelessBenchTransport):
-    """Run one bounded pulse on the ESP32 and read its idle and measurement results."""
+    """Run a bounded PWM test on the ESP32 and read its idle and measurement results."""
 
     _NAME = 'lateral PWM'
     _BUILD = _STM32_BUILD = 'build-wireless-lateral-pwm'
     _COMMAND = 'M'
     _REPLY = 'LAT_R'
-    _MAP, _ARM, _START, _RESULT, _COUNT, _STOP = range(2, 8)
+    _VERSION = 1
+    _INFO_ATTEMPTS = 3
+    _MAP, _ARM, _START, _RESULT, _COUNT, _STOP, _ENABLE_TEST, _KEEP = range(2, 10)
     _OK, _ARMED, _RUNNING, _COMPLETE = range(4)
+    _UNMAPPED = 6
     _NO_COUNT = 11
     _STATUS_MESSAGES = {
         4: 'The ESP32 stopped the pulse.',
@@ -633,9 +726,22 @@ class WirelessLateralPwmBenchTransport(_WirelessBenchTransport):
         12: 'The ESP32 could not start the pulse.',
     }
     _PWM_LOW = 1
+    _PWM_LOW_ENABLE_HIGH = 3
     _MAPPED_ENABLE_LOW = 7
     _LOW = '0/0/0/0'
     _HZ = 10000
+    _SCOPE = 0x08
+    _RAMP = 0x10
+    _RAMP_ENABLE = 0x20
+    _ENABLE_HOLD = 1
+    _ENABLE_KEEP = 2
+    _ENABLE_TIMEOUT_S = 10
+    _ENABLE_REFRESH_S = 2.5
+    _MOTOR_RAMP_REFRESH_S = .1
+
+    def __init__(self, port, *, shared_serial=None):
+        self.enable_mapping_confirmed = False
+        super().__init__(port, shared_serial=shared_serial)
 
     def _require_status(self, reply, expected, action):
         if reply is None:
@@ -648,17 +754,23 @@ class WirelessLateralPwmBenchTransport(_WirelessBenchTransport):
 
     def _check_info(self, reply):
         version, flags, reserved = self._require_status(reply, self._OK, 'checking the wireless bench')
-        if version != 1 or reserved != 0:
+        if version != self._VERSION or reserved != 0:
             raise ValueError(f'Unexpected wireless lateral PWM firmware identity. Load {self._BUILD} on the ESP32.')
+        self._check_idle_flags(flags)
+
+    def _check_idle_flags(self, flags):
         if flags not in (self._PWM_LOW, self._MAPPED_ENABLE_LOW):
             raise ValueError('The ESP32 did not confirm idle PWM and enable. Use the physical STOP and check the wiring.')
         self.enable = '0' if flags == self._MAPPED_ENABLE_LOW else 'unmapped'
+        if self.enable == '0':
+            self.enable_mapping_confirmed = True
 
     def confirm_enable_mapping(self):
         reply = self._request(self._MAP, 3)
         if self._require_status(reply, self._OK, 'confirming PA3') != (self._MAPPED_ENABLE_LOW, 0, 0):
             raise ValueError('The ESP32 did not confirm that the mapped PA3 and the PWM outputs are low.')
         self.enable = '0'
+        self.enable_mapping_confirmed = True
 
     def _verify_idle(self, flags):
         expected = self._MAPPED_ENABLE_LOW if self.enable == '0' else self._PWM_LOW
@@ -666,17 +778,72 @@ class WirelessLateralPwmBenchTransport(_WirelessBenchTransport):
             raise ValueError('The ESP32 did not report the expected low PWM and enable state.')
         return self._LOW, self.enable
 
+    def _stop_and_read_idle(self, *, require_enable_mapping=False):
+        reply = None
+        for attempt in range(2):
+            try:
+                reply = self._request(self._STOP, allow_missed=True)
+            except OSError as err:
+                if attempt or not isinstance(err.__cause__, TimeoutError):
+                    raise
+                continue
+            if reply is not None:
+                break
+        flags, middle, high = self._require_status(reply, self._OK, 'disabling the lateral outputs')
+        if middle or high:
+            raise ValueError('Malformed stop reply.')
+        if require_enable_mapping and flags == self._PWM_LOW:
+            self.enable = 'unmapped'
+            raise LateralEnableMappingLost(
+                'PWM outputs read LOW. The ESP32 lost its GPA3 mapping. '
+                'Tick the isolation box and select Confirm GPA3.')
+        if flags == self._MAPPED_ENABLE_LOW and self.enable_mapping_confirmed:
+            self.enable = '0'
+        return self._verify_idle(flags)
+
     def _record_stop(self, row):
         try:
-            reply = self._request(self._STOP, allow_missed=True)
-            if reply is None:
-                reply = self._request(self._STOP, allow_missed=True)
-            flags, middle, high = self._require_status(reply, self._OK, 'stopping the pulse')
-            if middle or high:
-                raise ValueError('Malformed stop reply.')
-            row['idle_levels'], row['enable_off'] = self._verify_idle(flags)
+            row['idle_levels'], row['enable_off'] = self._stop_and_read_idle(require_enable_mapping=self.enable == '0')
+        except LateralEnableMappingLost:
+            raise
         except (OSError, ValueError) as err:
             row.update(outcome='fail', detail=f"{row['detail']} Stop could not be confirmed. {err}")
+
+    def _verify_enable_high(self, reply):
+        settings = self._require_status(reply, self._ARMED, 'holding GPA3 HIGH')
+        if settings != (self._PWM_LOW_ENABLE_HIGH, self._ENABLE_TIMEOUT_S, 0):
+            raise ValueError('Expected GPA3 HIGH and four PWM outputs LOW.')
+
+    def run_enable_test(self, stop, high_readback):
+        if self.enable != '0':
+            raise ValueError('Confirm GPA3 (U4 pin 24) before testing the enable output.')
+        if stop.is_set():
+            return 'Enable test cancelled. GPA3 was already LOW.'
+        try:
+            reply = self._request(self._ENABLE_TEST, self._ENABLE_HOLD, allow_missed=True)
+            if reply == (9, 0, 0, 0):
+                return 'Install build-lateral-enable-hold on the ESP32 to hold the enable pin HIGH.'
+            self._verify_enable_high(reply)
+            high_readback.set()
+            last_reply = time.monotonic()
+            while not stop.wait(self._ENABLE_REFRESH_S):
+                reply = self._request(self._ENABLE_TEST, self._ENABLE_KEEP, allow_missed=True)
+                if reply is not None:
+                    self._verify_enable_high(reply)
+                    last_reply = time.monotonic()
+                elif time.monotonic() - last_reply >= self._ENABLE_TIMEOUT_S:
+                    raise OSError('The ESP32 stopped replying to the enable hold.')
+        except (OSError, ValueError) as err:
+            return f'Enable hold ended. {err} GPA3 read back LOW.'
+        finally:
+            self._stop_and_read_idle(require_enable_mapping=True)
+        return 'GPA3 read back HIGH, then LOW. All four PWM outputs read back LOW.'
+
+    def set_enable_low(self):
+        if self.enable != '0':
+            raise ValueError('Confirm GPA3 (U4 pin 24) before testing the enable output.')
+        self._stop_and_read_idle(require_enable_mapping=True)
+        return 'GPA3 and all four PWM outputs read back LOW.'
 
     def _read_completion(self, token, stop):
         for _ in range(3):
@@ -686,6 +853,16 @@ class WirelessLateralPwmBenchTransport(_WirelessBenchTransport):
             if reply is not None and reply[0] != self._RUNNING:
                 return self._require_status(reply, self._COMPLETE, 'reading pulse completion')
         raise OSError('The ESP32 did not confirm pulse completion.')
+
+    def _wait_for_motor_ramp(self, token, duration_ms, stop):
+        end = time.monotonic() + duration_ms / 1000
+        while (remaining := end - time.monotonic()) > 0:
+            if stop.wait(min(remaining, self._MOTOR_RAMP_REFRESH_S)):
+                raise LateralBenchStopped()
+            reply = self._request(self._KEEP, *token, allow_missed=True)
+            if reply is None or reply[0] != self._RUNNING:
+                return self._require_status(reply, self._COMPLETE, 'maintaining the powered ramp')
+        return self._read_completion(token, stop)
 
     def _read_speed(self, row, token):
         try:
@@ -702,18 +879,45 @@ class WirelessLateralPwmBenchTransport(_WirelessBenchTransport):
         except (OSError, ValueError) as err:
             row['detail'] = f'Encoder reading unavailable. {err} PWM and PA3 read back low.'
 
-    def _run_pulse(self, key, duty, duration_ms, row, stop):
-        powered = row['test'] == 'motor'
+    def _run_pulse(self, key, duty, duration_ms, row, stop, *, ramp_enable=False):
+        motor_ramp = row['test'] == 'motor ramp'
+        powered = motor_ramp or row['test'] == 'motor'
+        ramp = ramp_enable or row['test'] == 'scope ramp'
         try:
             if stop.is_set():
                 raise LateralBenchStopped()
-            settings = tuple(LATERAL_OUTPUTS).index(key) | ((duration_ms >> 8) << 2)
+            if motor_ramp:
+                packet_duration = LATERAL_MOTOR_RAMP_HOLD_SECONDS
+            else:
+                packet_duration = LATERAL_SCOPE_HOLD_SECONDS if ramp else duration_ms
+            settings = tuple(LATERAL_OUTPUTS).index(key) | ((packet_duration >> 8) << 2)
             if not powered:
-                settings |= 0x08
-            pulse = (settings, duty, duration_ms & 0xff)
-            token = self._require_status(self._request(self._ARM, *pulse), self._ARMED, 'arming one pulse')
+                settings |= self._SCOPE
+            if ramp:
+                settings |= self._RAMP
+            if ramp_enable:
+                settings |= self._RAMP_ENABLE
+            pulse = (settings, duty, packet_duration & 0xff)
+            arm = self._request(self._ARM, *pulse)
+            if ramp_enable and not powered and arm == (self._UNMAPPED, 0, 0, 0):
+                self.enable = 'unmapped'
+                if stop.is_set():
+                    raise LateralBenchStopped()
+                self.confirm_enable_mapping()
+                if stop.is_set():
+                    raise LateralBenchStopped()
+                arm = self._request(self._ARM, *pulse)
+            if ramp and arm == (9, 0, 0, 0):
+                if motor_ramp:
+                    raise ValueError('Install build-lat-motor-ramp on the ESP32 to run the powered ramp.')
+                if ramp_enable:
+                    raise ValueError('Install build-lat-ramp-enable on the ESP32 to ramp with GPA3 HIGH.')
+                raise ValueError('Update build-wireless-lateral-ramp on the ESP32 to run the five-second hold.')
+            token = self._require_status(arm, self._ARMED, 'arming one pulse')
             if not any(token):
                 raise ValueError('The ESP32 returned an empty arm token.')
+            if ramp_enable:
+                self.enable = '0'
             if stop.is_set():
                 raise LateralBenchStopped()
             # A lost start reply can follow an executed pulse. Send STOP and leave start unrepeated.
@@ -721,11 +925,15 @@ class WirelessLateralPwmBenchTransport(_WirelessBenchTransport):
                                            self._RUNNING, 'starting the pulse')
             if started != pulse:
                 raise ValueError('The ESP32 reported different pulse settings.')
+            enable_on = self.enable if (ramp and not ramp_enable) or self.enable == 'unmapped' else '1'
             row.update(reported_hz=self._HZ, reported_duty_pct=duty, burst_limit_ms=duration_ms,
-                       enable_on='1' if self.enable == '0' else 'unmapped', active_reply=True)
-            if stop.wait(duration_ms / 1000):
-                raise LateralBenchStopped()
-            flags, low, high = self._read_completion(token, stop)
+                       enable_on=enable_on, active_reply=True)
+            if motor_ramp:
+                flags, low, high = self._wait_for_motor_ramp(token, duration_ms, stop)
+            else:
+                if stop.wait(duration_ms / 1000):
+                    raise LateralBenchStopped()
+                flags, low, high = self._read_completion(token, stop)
             elapsed_ms = low | high << 8
             if elapsed_ms < duration_ms:
                 raise ValueError('The ESP32 reported a short or unavailable timing window.')
@@ -757,21 +965,127 @@ class WirelessLateralPwmBenchTransport(_WirelessBenchTransport):
                 break
         return rows
 
-    def run_motor(self, key, duty, duration_ms, stop, counts_per_rev=None):
+    def run_motor(self, key, duty, duration_ms, stop, counts_per_rev=None, *, ramp=False):
         if self.enable != '0':
             raise ValueError('Verify and configure the PA3 enable before a motor test.')
-        if (key not in LATERAL_OUTPUTS or type(duty) is not int or duty not in LATERAL_MOTOR_DUTY
-                or type(duration_ms) is not int or duration_ms not in LATERAL_MOTOR_DURATION_MS):
-            raise ValueError('Select one output. Use 10–50% duty and 100–500 ms.')
+        if key not in LATERAL_DRIVE_DIRECTIONS:
+            raise ValueError('Select Motor 1 RPWM or Motor 1 LPWM for the shared lateral drive.')
+        duty_range = LATERAL_MOTOR_RAMP_DUTY if ramp else LATERAL_MOTOR_DUTY
+        if type(duty) is not int or duty not in duty_range:
+            raise ValueError(f'Select one output and use a whole duty from {duty_range.start} to {duty_range.stop - 1}%.')
+        if ramp:
+            duration_ms = LATERAL_MOTOR_RAMP_MS
+        elif type(duration_ms) is not int or duration_ms not in LATERAL_MOTOR_DURATION_MS:
+            raise ValueError('Use a pulse duration from 100 to 500 ms.')
         if counts_per_rev is not None and (type(counts_per_rev) is not int or counts_per_rev <= 0):
             raise ValueError('Use positive encoder counts per revolution.')
-        row = _lateral_test_row(key, uuid.uuid4().hex[:8], 'motor', 'nRF24')
+        row = _lateral_test_row(key, uuid.uuid4().hex[:8], 'motor ramp' if ramp else 'motor', 'nRF24')
         row['encoder_counts_per_rev'] = counts_per_rev
-        return [self._run_pulse(key, duty, duration_ms, row, stop)]
+        return [self._run_pulse(key, duty, duration_ms, row, stop, ramp_enable=ramp)]
+
+    def run_scope_ramp(self, key, stop, duty=50, *, enable_high=False):
+        if enable_high and not self.enable_mapping_confirmed:
+            raise ValueError('Confirm GPA3 (U4 pin 24) before running a ramp with enable HIGH.')
+        if key not in LATERAL_OUTPUTS or type(duty) is not int or not 10 <= duty <= 90:
+            raise ValueError('Select one output and enter a whole peak duty from 10 to 90%.')
+        test = 'scope ramp + enable' if enable_high else 'scope ramp'
+        row = _lateral_test_row(key, uuid.uuid4().hex[:8], test, 'nRF24')
+        duration_ms = 2 * LATERAL_SCOPE_RAMP_MS + 1000 * LATERAL_SCOPE_HOLD_SECONDS
+        return [self._run_pulse(key, duty, duration_ms, row, stop, ramp_enable=enable_high)]
+
+
+class WirelessLateralMotionTransport(WirelessLateralPwmBenchTransport):
+    """Send one bounded displacement and renew it until completion or a stop request."""
+
+    _NAME = 'lateral motion'
+    _BUILD = 'build-wireless-lateral-100ms'
+    _INFO, _ARM_MOTION, _REVERSE, _FORWARD, _TICK = range(10, 15)
+    _KEEP_INTERVAL_S = .075  # Delay after a reply on version 2.
+    _FAST_RENEWAL_PERIOD_S = .040  # Target interval between sends on version 3.
+    _RATE_STEP = 4
+    _STATUS_MESSAGES = {
+        **WirelessLateralPwmBenchTransport._STATUS_MESSAGES,
+        4: 'The controller stopped the move because the link or motion time limit expired.',
+        11: 'The lateral encoder is unavailable.',
+        12: 'The ESP32 could not initialize or update lateral PWM.',
+        13: 'The move exceeds the controller distance or encoder limit.',
+        14: 'The encoder showed no forward progress.',
+        15: 'The encoder moved opposite the commanded direction.',
+        16: 'GPA3 did not read back HIGH at the start of lateral motion.',
+        17: 'The ESP32 expired the link renewal. Enable transmission-loss protection again.',
+    }
+
+    def _check_info(self, reply):
+        if reply is not None and reply[0] == 9:
+            raise ValueError('Install the current wireless lateral motion firmware on the ESP32.')
+        version, flags, timeout_ms = self._require_status(reply, self._OK, 'checking lateral motion')
+        if (version, timeout_ms) not in ((2, 0), (3, 100)):
+            raise ValueError('Install the current wireless lateral motion firmware on the ESP32.')
+        self._check_idle_flags(flags)
+        self.link_loss_timeout_ms = 350 if version == 2 else timeout_ms
+
+    def reference(self, origin, scale):
+        limit_counts = WIRELESS_LATERAL_MOVE_LIMIT_M * abs(scale)
+        if not 1 <= limit_counts < 65536 or not -8388608 <= origin <= 8388607:
+            raise ValueError('The lateral reference or 4 m move limit exceeds the controller format.')
+        limit = int(limit_counts)
+        if self.enable != '0':
+            self.confirm_enable_mapping()
+        if self._require_status(self._request(self._ARM_MOTION, limit & 0xff, limit >> 8, int(scale < 0)),
+                                self._OK, 'arming the lateral drive') != (0, 0, 0):
+            raise ValueError('Unexpected lateral arming reply.')
+        self.origin, self.scale, self.limit = origin, scale, limit
+
+    def move_payload(self, distance_m, speed_mps):
+        if not math.isfinite(distance_m) or abs(distance_m) > WIRELESS_LATERAL_MOVE_LIMIT_M:
+            raise ValueError(f'A lateral move can travel at most {WIRELESS_LATERAL_MOVE_LIMIT_M:g} m.')
+        rate = speed_mps * abs(self.scale) / self._RATE_STEP
+        if not math.isfinite(rate) or not 1 <= rate < 256:
+            raise ValueError('The lateral speed is outside the controller range.')
+        distance = min(self.limit, round(abs(distance_m) * abs(self.scale)))
+        operation = self._FORWARD if distance_m >= 0 else self._REVERSE
+        return operation, distance & 0xff, distance >> 8, int(rate)
+
+    def stop(self):
+        try:
+            self._stop_and_read_idle(require_enable_mapping=True)
+        except LateralEnableMappingLost as err:
+            raise OSError(str(err)) from err
+
+    def move(self, command, stop, report, *, ui_responsive=None):
+        operation, *arguments = command
+        fast_renewal = self.link_loss_timeout_ms == 100
+        try:
+            while not stop.is_set():
+                if ui_responsive is not None and not ui_responsive():
+                    raise OSError('The dashboard stopped processing input during lateral motion.')
+                sent_at = time.monotonic()
+                reply = self._request(operation, *arguments, allow_missed=True)
+                if reply is None or reply[0] not in (self._RUNNING, self._COMPLETE):
+                    self._require_status(reply, self._RUNNING, 'running lateral motion')
+                status, *data = reply
+                raw = int.from_bytes(bytes(data), 'little', signed=True)
+                reading = EncoderBenchSample(raw - self.origin, None, None)
+                report(WirelessEncoderReading('ok', time.monotonic_ns() // 1000, raw, reading))
+                if status == self._COMPLETE:
+                    return 'Lateral target reached. PWM and enable read back LOW.'
+                delay = self._KEEP_INTERVAL_S
+                if fast_renewal:
+                    delay = max(0., sent_at + self._FAST_RENEWAL_PERIOD_S - time.monotonic())
+                if stop.wait(delay):
+                    break
+                operation, arguments = self._TICK, ()
+            return 'Lateral motion stopped. PWM and enable read back LOW.'
+        finally:
+            self.stop()
 
 
 class BrakeActivationRequested(Exception):
     """The operator asked to clear the brake release test."""
+
+
+class BrakeReleaseInterrupted(OSError):
+    """A keepalive failed and the controller confirmed both brake requests LOW."""
 
 
 class Stm32BrakeBridgeDetected(OSError):
@@ -818,6 +1132,12 @@ class _BrakeBenchCommands:
         except BrakeActivationRequested:
             self.activate_brake()
             return None
+        except (OSError, ValueError) as err:
+            try:
+                self.activate_brake()
+            except (OSError, ValueError) as stop_err:
+                raise OSError(f'{err} Brake stop could not be confirmed. {stop_err}') from err
+            raise BrakeReleaseInterrupted(str(err)) from err
 
     def set_simulated_upper(self, high):
         level = int(high)
@@ -828,7 +1148,17 @@ class _BrakeBenchCommands:
 
     def deactivate_brake(self, activate_requested=None):
         try:
-            reply = self._exchange('BRK ARM 5 2', 'BRK_ARMED', 'BRK_BLOCKED', activate_requested=activate_requested)
+            reply = self._exchange('BRK FEATURES', 'BRK_FEATURES', activate_requested=activate_requested)
+            if reply != BRAKE_TEST_FEATURES:
+                raise ValueError('Unexpected isolated brake capability.')
+        except BrakeActivationRequested:
+            return False
+        except (OSError, ValueError) as err:
+            raise VerticalBrakeReleaseUnavailable(
+                f'Load build-wireless-brake-timeout for the {BRAKE_FAST_TEST_MS} ms isolated test. {err}') from err
+        try:
+            reply = self._exchange('BRK ARM 5 2 1', 'BRK_ARMED', 'BRK_BLOCKED',
+                                   activate_requested=activate_requested)
             if reply == 'BRK_BLOCKED,home_inhibit':
                 self.activate_brake()
                 return False
@@ -904,9 +1234,10 @@ class _WirelessBrakeCommands(_BrakeBenchCommands):
         'BRK STATUS': (2, 0, 0, 0),
         'BRK HOME 0': (3, 0, 0, 0),
         'BRK HOME 1': (3, 1, 0, 0),
-        'BRK ARM 5 2': (4, 5, 2, 0),
+        'BRK ARM 5 2 1': (4, 5, 2, 1),
         'BRK RELEASE': (5, 0, 0, 0),
         'BRK KEEP': (6, 0, 0, 0),
+        'BRK FEATURES': (7, 0, 0, 0),
     }
     _FAILURES = {
         2: 'BRK_BLOCKED,home_inhibit',
@@ -981,7 +1312,11 @@ class _WirelessBrakeCommands(_BrakeBenchCommands):
             return 'BRK_ERROR,output_setup'
         if code != 0:
             return self._FAILURES.get(code, f'BRK_ERROR,wireless_status_{code}')
-        if command == 'BRK ARM 5 2':
+        if command == 'BRK FEATURES':
+            if (first, second, third) == (BRAKE_FAST_TEST_MS, 1, 0):
+                return BRAKE_TEST_FEATURES
+            raise ValueError('Unexpected ESP32 fast brake test capability.')
+        if command == 'BRK ARM 5 2 1':
             self._arm_token = (first, second, third)
             if not any(self._arm_token):
                 raise ValueError('ESP32 returned an empty brake arm token.')
@@ -1033,6 +1368,9 @@ class SimulatedDevice:
         self.refs={'lateral':False,'hoist':False};self.state='IDLE';self.faults=set()
         self.fault_source=False;self.profile=None;self.jog=None;self.jog_expiry=None
         self.stop_id=None;self.manual_brake_release=False
+        self.connection_loss_fault_enabled = False
+        self.radio_lost_at = None
+        self.power_lost_at = None
         self.h_sensor_origin_m = self.h
         self.load_calibration = LoadCellCalibration()
         self.load_calibration.tare([120000] * CAPTURE_SAMPLES)
@@ -1179,13 +1517,22 @@ class SimulatedDevice:
     def approach(v,target,change):
         return min(target,v+change) if v<target else max(target,v-change)
 
+    def _check_connection_loss(self):
+        if self.connection_loss_fault_enabled:
+            # The power-cut input models a stop path outside the ESP32.
+            for since, fault in ((self.radio_lost_at, 'LINK_TIMEOUT'), (self.power_lost_at, 'ESP32_POWER_LOSS')):
+                if since is not None and self.now >= since + SIM_CONNECTION_LOSS_S and fault not in self.faults:
+                    self._interrupt(fault)
+        if (self.power_lost_at is None and self.session and self.now-self.last_active >= self.c['link_timeout_s']
+                and 'LINK_TIMEOUT' not in self.faults):
+            self._interrupt('LINK_TIMEOUT')
+
     def advance(self,now):
         if now<self.now:return
         while self.now+1e-9<now:
             dt=min(.02,now-self.now);self.now+=dt
-            if self.session and self.now-self.last_active>=self.c['link_timeout_s'] and 'LINK_TIMEOUT' not in self.faults:
-                self._interrupt('LINK_TIMEOUT')
-            if self.jog_expiry is not None and self.now>=self.jog_expiry:
+            self._check_connection_loss()
+            if self.power_lost_at is None and self.jog_expiry is not None and self.now>=self.jog_expiry:
                 self._interrupt('JOG_EXPIRED')
             old_vs=self.vs
             if self.profile:
@@ -1226,18 +1573,39 @@ class SimulatedDevice:
 
 class SimulationTransport:
     def __init__(self,cfg,now=0.):
-        self.device=SimulatedDevice(cfg,now);self.paused=False;self.closed=False
+        self.device=SimulatedDevice(cfg,now);self.closed=False
+
+    @property
+    def paused(self):
+        return self.device.radio_lost_at is not None
+
+    @paused.setter
+    def paused(self, paused):
+        if paused != self.paused:
+            self.device.radio_lost_at = self.device.now if paused else None
+
+    def set_power_loss(self, active, now):
+        self.device.advance(now)
+        if active and self.device.power_lost_at is None:
+            self.device.power_lost_at = self.device.now
+        elif not active and self.device.power_lost_at is not None:
+            self.device.power_lost_at = None
+            self.device.last_active = self.device.now
+
+    @property
+    def _link_available(self):
+        return not self.paused and self.device.power_lost_at is None
 
     def send(self,message,now):
         if self.closed:raise OSError('Simulation is closed')
         self.device.advance(now)
-        if not self.paused:self.device.receive(dict(message),now)
+        if self._link_available:self.device.receive(dict(message),now)
 
     def poll(self,now):
         if self.closed:return []
         self.device.advance(now)
         out=list(self.device.outbox);self.device.outbox.clear()
-        return [] if self.paused else out
+        return out if self._link_available else []
 
     def close(self):
         self.closed=True

@@ -12,6 +12,8 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -28,9 +30,12 @@ enum {
     BRAKE_ARM_MS = 10000,
     BRAKE_PULSE_MS = 250,
     BRAKE_LATCH_MS = 1500,
-    BRAKE_RELEASE_LEASE_MS = 2000,
     BRAKE_RETRY_MS = 25,
     BRAKE_TOKEN_MASK = 0xffffff,
+    CONSOLE_LINE_BYTES = 48,
+    CONTROL_PRIORITY = 5,
+    RADIO_PRIORITY = 3,
+    SENSOR_PRIORITY = 2,
 };
 static const uint8_t ce_mask = 1U << REII_RF_CE_GPA;
 static const uint8_t hx711_mask = 1U << REII_HX711_DATA_GPA;
@@ -44,6 +49,7 @@ static const uint8_t lateral_enable_mask = 1U << REII_LATERAL_ENABLE_GPA;
 typedef struct {
     i2c_master_dev_handle_t expander;
     spi_device_handle_t spi;
+    SemaphoreHandle_t expander_lock;
     uint8_t latch_a;
 #if REII_LATERAL_ENABLE_GPA >= 0
     bool lateral_enable_ready;
@@ -60,22 +66,38 @@ static void output(gpio_num_t pin, gpio_mode_t mode, uint32_t level)
 static bool mcp_write(board_io *board, uint8_t reg, uint8_t value)
 {
     uint8_t data[] = {reg, value};
-    return i2c_master_transmit(board->expander, data, sizeof data, 10) == ESP_OK;
+    xSemaphoreTakeRecursive(board->expander_lock, portMAX_DELAY);
+    const bool ok = i2c_master_transmit(board->expander, data, sizeof data, 10) == ESP_OK;
+    xSemaphoreGiveRecursive(board->expander_lock);
+    return ok;
 }
 
 static bool mcp_read(board_io *board, uint8_t reg, uint8_t *value)
 {
-    return i2c_master_transmit_receive(board->expander, &reg, 1, value, 1, 10) == ESP_OK;
+    xSemaphoreTakeRecursive(board->expander_lock, portMAX_DELAY);
+    const bool ok = i2c_master_transmit_receive(board->expander, &reg, 1, value, 1, 10) == ESP_OK;
+    xSemaphoreGiveRecursive(board->expander_lock);
+    return ok;
 }
 
 static bool set_port_a_output(board_io *board, uint8_t mask, bool high)
 {
-    uint8_t value = high ? (board->latch_a | mask) : (board->latch_a & ~mask);
-    if (!mcp_write(board, MCP_OLATA, value)) {
-        return false;
+    xSemaphoreTakeRecursive(board->expander_lock, portMAX_DELAY);
+    const uint8_t value = high ? (board->latch_a | mask) : (board->latch_a & ~mask);
+    const bool ok = mcp_write(board, MCP_OLATA, value);
+    if (ok) {
+        board->latch_a = value;
     }
-    board->latch_a = value;
-    return true;
+    xSemaphoreGiveRecursive(board->expander_lock);
+    return ok;
+}
+
+static uint8_t port_a_latch(board_io *board)
+{
+    xSemaphoreTakeRecursive(board->expander_lock, portMAX_DELAY);
+    const uint8_t latch = board->latch_a;
+    xSemaphoreGiveRecursive(board->expander_lock);
+    return latch;
 }
 
 static bool esp_ce(void *context, bool high)
@@ -87,11 +109,14 @@ static bool configure_low_output(board_io *board, uint8_t mask)
 {
     uint8_t direction;
     uint8_t readback;
-    return mcp_read(board, MCP_IODIRA, &direction)
+    xSemaphoreTakeRecursive(board->expander_lock, portMAX_DELAY);
+    const bool ok = mcp_read(board, MCP_IODIRA, &direction)
         && set_port_a_output(board, mask, false)
         && mcp_write(board, MCP_IODIRA, direction & ~mask)
         && mcp_read(board, MCP_IODIRA, &readback)
         && readback == (uint8_t)(direction & ~mask);
+    xSemaphoreGiveRecursive(board->expander_lock);
+    return ok;
 }
 
 static bool read_hx711_data(void *context, bool *high)
@@ -107,9 +132,11 @@ static bool read_hx711_data(void *context, bool *high)
 static bool configure_hx711(board_io *board)
 {
     uint8_t direction, pulls;
-    return mcp_read(board, MCP_IODIRA, &direction) && (direction & hx711_mask)
-        && mcp_read(board, MCP_GPPUA, &pulls) && mcp_write(board, MCP_GPPUA, pulls | hx711_mask)
-        && sensor_bench_enable_load(read_hx711_data, board);
+    xSemaphoreTakeRecursive(board->expander_lock, portMAX_DELAY);
+    const bool pins_ready = mcp_read(board, MCP_IODIRA, &direction) && (direction & hx711_mask)
+        && mcp_read(board, MCP_GPPUA, &pulls) && mcp_write(board, MCP_GPPUA, pulls | hx711_mask);
+    xSemaphoreGiveRecursive(board->expander_lock);
+    return pins_ready && sensor_bench_enable_load(read_hx711_data, board);
 }
 
 #if REII_LATERAL_ENABLE_GPA >= 0
@@ -120,15 +147,17 @@ static bool set_lateral_enable(void *context, bool high)
         return false;
     }
     uint8_t pins;
-    if (set_port_a_output(board, lateral_enable_mask, high)
+    xSemaphoreTakeRecursive(board->expander_lock, portMAX_DELAY);
+    const bool ok = set_port_a_output(board, lateral_enable_mask, high)
         && mcp_read(board, MCP_GPIOA, &pins)
-        && ((pins & lateral_enable_mask) != 0) == high) {
-        return true;
+        && ((pins & lateral_enable_mask) != 0) == high;
+    if (!ok) {
+        /* Keep subsequent CE writes from reasserting enable after an I2C error. */
+        board->latch_a &= (uint8_t)~lateral_enable_mask;
+        mcp_write(board, MCP_OLATA, board->latch_a);
     }
-    /* Keep subsequent CE writes from reasserting enable after an I2C error. */
-    board->latch_a &= (uint8_t)~lateral_enable_mask;
-    mcp_write(board, MCP_OLATA, board->latch_a);
-    return false;
+    xSemaphoreGiveRecursive(board->expander_lock);
+    return ok;
 }
 #endif
 
@@ -228,7 +257,7 @@ typedef enum {
 } brake_state;
 
 typedef struct {
-    char line[48];
+    char line[CONSOLE_LINE_BYTES];
     size_t used;
     bool discard_line;
     uint32_t run;
@@ -239,10 +268,49 @@ typedef struct {
     uint32_t brake_rf_run;
     uint32_t brake_rf_token;
     uint32_t brake_token_counter;
-    uint32_t load_rf_run;
     uint16_t brake_rf_seq;
+    bool brake_release_armed;
     bool simulated_upper;
+    bool sensor_busy;
 } bench_console;
+
+typedef enum {
+    CONTROL_RADIO_REQUEST,
+    CONTROL_RELEASE_ACTIVE,
+    CONTROL_RADIO_STOP,
+    CONTROL_SENSOR_COMPLETE,
+} control_event_kind;
+
+typedef struct {
+    control_event_kind kind;
+    reii_rf_frame frame;
+    bool wireless;
+} control_event;
+
+typedef struct {
+    bool send;
+    reii_rf_frame frame;
+    pwm_bench_result pwm;
+} radio_reply;
+
+typedef struct {
+    reii_rf_frame frame;
+    char line[CONSOLE_LINE_BYTES];
+    bool wireless;
+    bool outputs_active;
+} sensor_request;
+
+typedef struct {
+    board_io *board;
+    const reii_rf *radio;
+    QueueHandle_t control_events;
+    QueueHandle_t radio_replies;
+    QueueHandle_t sensor_requests;
+    esp_err_t pwm_status;
+    bool expander_ready;
+    bool usb_ready;
+    bool brake_ready;
+} bench_tasks;
 
 static bool brake_active(const bench_console *console)
 {
@@ -286,15 +354,17 @@ static bool brake_home_inhibit(board_io *board, const bench_console *console)
 static bool write_brake_outputs(board_io *board, uint8_t high)
 {
     /* Future writes to Port A must keep the brake low after an uncertain I2C write. */
+    xSemaphoreTakeRecursive(board->expander_lock, portMAX_DELAY);
     board->latch_a &= (uint8_t)~brake_mask;
     const uint8_t latch = board->latch_a | high;
     uint8_t pins;
-    if (!mcp_write(board, MCP_OLATA, latch) || !mcp_read(board, MCP_GPIOA, &pins)
-        || (pins & brake_mask) != high) {
-        return false;
+    const bool ok = mcp_write(board, MCP_OLATA, latch) && mcp_read(board, MCP_GPIOA, &pins)
+        && (pins & brake_mask) == high;
+    if (ok) {
+        board->latch_a = latch;
     }
-    board->latch_a = latch;
-    return true;
+    xSemaphoreGiveRecursive(board->expander_lock);
+    return ok;
 }
 
 static void brake_console_reply(const char *message)
@@ -307,11 +377,13 @@ static bool finish_brake_test(board_io *board, bench_console *console, const cha
 {
     console->brake_rf_run = 0;
     console->brake_rf_token = 0;
+    console->brake_release_armed = false;
     if (write_brake_outputs(board, 0)) {
         console->brake = BRAKE_IDLE;
         if (event) {
-            printf("%s,magnet=0,latch=0\n", event);
-            fflush(stdout);
+            char message[64];
+            snprintf(message, sizeof message, "%s,magnet=0,latch=0\r\n", event);
+            brake_console_reply(message);
         }
         return true;
     }
@@ -329,11 +401,11 @@ static void poll_brake_test(board_io *board, bench_console *console)
     const uint32_t now = now_ms();
     const uint32_t elapsed = now - console->brake_since_ms;
     if (console->brake == BRAKE_RELEASED) {
-        if (now - console->release_keep_ms >= BRAKE_RELEASE_LEASE_MS) {
+        if (now - console->release_keep_ms >= REII_BRK_FAST_TEST_MS) {
             finish_brake_test(board, console, "BRK_LINK_STOP");
         } else if (brake_home_inhibit(board, console)) {
             finish_brake_test(board, console, "BRK_HOME_STOP");
-        } else if ((board->latch_a & latch_mask) && now_ms() - console->brake_since_ms >= BRAKE_LATCH_MS
+        } else if ((port_a_latch(board) & latch_mask) && now_ms() - console->brake_since_ms >= BRAKE_LATCH_MS
                    && !write_brake_outputs(board, magnet_mask)) {
             finish_brake_test(board, console, "BRK_ERROR,latch_low_unconfirmed");
         }
@@ -375,7 +447,7 @@ static reii_brk_result sample_brake_status(board_io *board, bench_console *conso
     }
     const bool released = console->brake == BRAKE_RELEASED;
     uint8_t pins;
-    if (!mcp_read(board, MCP_GPIOA, &pins) || (released && (pins & brake_mask) != (board->latch_a & brake_mask))) {
+    if (!mcp_read(board, MCP_GPIOA, &pins) || (released && (pins & brake_mask) != (port_a_latch(board) & brake_mask))) {
         if (released) {
             return finish_brake_test(board, console, NULL) ? REII_BRK_READBACK : REII_BRK_LOW_UNCONFIRMED;
         }
@@ -416,7 +488,7 @@ static void report_brake_status(board_io *board, bench_console *console, bool ke
 
 static reii_brk_result prepare_brake_arm(board_io *board, bench_console *console)
 {
-    if (brake_active(console) || lateral_bench_active()) {
+    if (brake_active(console) || lateral_bench_active() || console->sensor_busy) {
         return REII_BRK_BUSY;
     }
     if (brake_pin_conflict()) {
@@ -429,6 +501,7 @@ static reii_brk_result prepare_brake_arm(board_io *board, bench_console *console
         return REII_BRK_SETUP;
     }
     console->run = 0;
+    console->brake_release_armed = false;
     console->brake = BRAKE_ARMED;
     console->brake_since_ms = now_ms();
     return REII_BRK_OK;
@@ -436,14 +509,18 @@ static reii_brk_result prepare_brake_arm(board_io *board, bench_console *console
 
 static void arm_brake_test(board_io *board, bench_console *console, const char *command)
 {
-    char expected[sizeof("ARM 0 0")];
+    char expected[sizeof("ARM 0 0 1")];
     snprintf(expected, sizeof expected, "ARM %d %d", REII_BRAKE_MAGNET_GPA, REII_BRAKE_LATCH_GPA);
-    if (strcmp(command, expected) != 0) {
+    const bool pulse = strcmp(command, expected) == 0;
+    snprintf(expected, sizeof expected, "ARM %d %d 1", REII_BRAKE_MAGNET_GPA, REII_BRAKE_LATCH_GPA);
+    const bool release = strcmp(command, expected) == 0;
+    if (!pulse && !release) {
         printf("BRK_BLOCKED,verify_u4_mapping,use=BRK %s\n", expected);
         return;
     }
     switch (prepare_brake_arm(board, console)) {
     case REII_BRK_OK:
+        console->brake_release_armed = release;
         printf("BRK_ARMED,magnet=0,latch=0,pulse_ms=%d,arm_ms=%d\n", BRAKE_PULSE_MS, BRAKE_ARM_MS);
         break;
     case REII_BRK_BUSY: puts("BRK_BLOCKED,bench_active"); break;
@@ -472,6 +549,11 @@ static reii_brk_result start_brake_test(board_io *board, bench_console *console,
 static void handle_brake_command(board_io *board, bool expander_ready, bench_console *console,
                                  const char *command)
 {
+    if (strcmp(command, "FEATURES") == 0) {
+        printf("BRK_FEATURES,lease_ms=%u,isolated=1\r\n", REII_BRK_FAST_TEST_MS);
+        fflush(stdout);
+        return;
+    }
     if (strcmp(command, "STOP") == 0) {
         if (console->brake == BRAKE_UNCONFIGURED) {
             puts("BRK_DISARMED,outputs=unconfigured");
@@ -503,8 +585,8 @@ static void handle_brake_command(board_io *board, bool expander_ready, bench_con
         return;
     }
     if (strcmp(command, "HELP") == 0) {
-        printf("BRK STATUS | BRK HOME 1 | BRK HOME 0 | BRK ARM %d %d | BRK MAGNET | BRK LATCH | BRK RELEASE | BRK KEEP | BRK STOP\n",
-               REII_BRAKE_MAGNET_GPA, REII_BRAKE_LATCH_GPA);
+        printf("BRK ARM %d %d for a pulse | BRK ARM %d %d 1 for release | BRK MAGNET | BRK LATCH | BRK RELEASE | BRK KEEP | BRK STOP\n",
+               REII_BRAKE_MAGNET_GPA, REII_BRAKE_LATCH_GPA, REII_BRAKE_MAGNET_GPA, REII_BRAKE_LATCH_GPA);
     } else if (!expander_ready) {
         puts("BRK_ERROR,expander_unavailable");
     } else if (status_requested) {
@@ -513,7 +595,8 @@ static void handle_brake_command(board_io *board, bool expander_ready, bench_con
     } else if (strncmp(command, "ARM", 3) == 0) {
         arm_brake_test(board, console, command);
     } else if (release_requested || strcmp(command, "MAGNET") == 0 || strcmp(command, "LATCH") == 0) {
-        if (console->brake == BRAKE_ARMED && console->brake_rf_run == 0) {
+        if (console->brake == BRAKE_ARMED && console->brake_rf_run == 0
+            && (!release_requested || console->brake_release_armed)) {
             const uint8_t high = release_requested ? brake_mask : (command[0] == 'M' ? magnet_mask : latch_mask);
             const reii_brk_result result = start_brake_test(board, console, high,
                                                           release_requested ? BRAKE_RELEASED : BRAKE_PULSING);
@@ -543,6 +626,13 @@ static reii_brk_result run_radio_brake_command(board_io *board, bench_console *c
         | ((uint32_t)request->data[3] << 16);
     const bool owns_release = console->brake_rf_run == request->run && console->brake_rf_token == argument;
     switch (operation) {
+    case REII_BRK_FEATURES:
+        if (argument != 0) {
+            return REII_BRK_BAD_REQUEST;
+        }
+        reply[0] = (uint8_t)REII_BRK_FAST_TEST_MS;
+        reply[1] = 1;
+        return REII_BRK_OK;
     case REII_BRK_STOP:
     case REII_BRK_HOME:
         if ((operation == REII_BRK_STOP && argument != 0) || argument > 1) {
@@ -581,13 +671,14 @@ static reii_brk_result run_radio_brake_command(board_io *board, bench_console *c
         return result;
     }
     case REII_BRK_ARM: {
-        if (argument != (REII_BRAKE_MAGNET_GPA | (REII_BRAKE_LATCH_GPA << 8))) {
+        if (argument != (REII_BRAKE_MAGNET_GPA | (REII_BRAKE_LATCH_GPA << 8) | REII_BRK_FAST_TEST_FLAG)) {
             return REII_BRK_MAPPING;
         }
         const reii_brk_result result = prepare_brake_arm(board, console);
         if (result != REII_BRK_OK) {
             return result;
         }
+        console->brake_release_armed = true;
         if (console->brake_token_counter == 0) {
             console->brake_token_counter = esp_random() & BRAKE_TOKEN_MASK;
         }
@@ -603,7 +694,7 @@ static reii_brk_result run_radio_brake_command(board_io *board, bench_console *c
     }
     case REII_BRK_RELEASE: {
         const uint16_t next_seq = console->brake_rf_seq == UINT16_MAX ? 1 : console->brake_rf_seq + 1;
-        if (console->brake != BRAKE_ARMED || !owns_release || request->seq != next_seq) {
+        if (console->brake != BRAKE_ARMED || !console->brake_release_armed || !owns_release || request->seq != next_seq) {
             return brake_home_inhibit(board, console) ? REII_BRK_INHIBITED : REII_BRK_DISARMED;
         }
         const reii_brk_result result = start_brake_test(board, console, brake_mask, BRAKE_RELEASED);
@@ -618,36 +709,7 @@ static reii_brk_result run_radio_brake_command(board_io *board, bench_console *c
     }
 }
 
-static bool reply_to_radio_brake(const reii_rf *radio, board_io *board, bench_console *console,
-                                const reii_rf_frame *request)
-{
-    /* Give the STM32 time to finish transmitting and start listening. */
-    esp_rom_delay_us(REII_RF_TURN_MS * 1000);
-    poll_brake_test(board, console);
-    reii_rf_frame reply = {.kind = REII_BRAKE_RESULT, .run = request->run, .seq = request->seq};
-    reply.data[0] = run_radio_brake_command(board, console, request, &reply.data[1]);
-    uint8_t payload[REII_RF_SIZE];
-    reii_frame_encode(payload, reply);
-    const bool release_started = request->data[0] == REII_BRK_RELEASE && reply.data[0] == REII_BRK_OK;
-    reii_tx_report tx = reii_rf_send(radio, payload);
-    if (release_started && tx.state == REII_TX_MAX_RT) {
-        /* A lost reply ACK can leave the peer waiting for an already started release.
-         * Retry the same result once, subject to the local inhibit and existing timer.
-         */
-        poll_brake_test(board, console);
-        if (console->brake == BRAKE_RELEASED) {
-            tx = reii_rf_send(radio, payload);
-        }
-    }
-    const bool listening = reii_rf_listen(radio);
-    if (console->brake_rf_run && (!listening || (release_started && tx.state != REII_TX_ACK))) {
-        finish_brake_test(board, console, "BRK_LINK_STOP");
-    }
-    poll_brake_test(board, console);
-    return listening;
-}
-
-static reii_load_status run_radio_load_command(board_io *board, bench_console *console,
+static reii_load_status run_radio_load_command(board_io *board, uint32_t *load_run,
                                                const reii_rf_frame *request, uint8_t reply[3])
 {
     const uint8_t operation = request->data[0];
@@ -659,11 +721,11 @@ static reii_load_status run_radio_load_command(board_io *board, bench_console *c
         if (gpa != REII_HX711_DATA_GPA) {
             return REII_LOAD_MAPPING;
         }
-        console->load_rf_run = 0;
+        *load_run = 0;
         if (!configure_hx711(board)) {
             return REII_LOAD_SETUP;
         }
-        console->load_rf_run = request->run;
+        *load_run = request->run;
         reply[0] = REII_HX711_DATA_GPA;
         return REII_LOAD_OK;
     }
@@ -678,7 +740,7 @@ static reii_load_status run_radio_load_command(board_io *board, bench_console *c
     if (operation != REII_LOAD_READ) {
         return REII_LOAD_BAD_REQUEST;
     }
-    if (console->load_rf_run != request->run) {
+    if (*load_run != request->run) {
         return REII_LOAD_UNVERIFIED;
     }
     int32_t count;
@@ -692,21 +754,52 @@ static reii_load_status run_radio_load_command(board_io *board, bench_console *c
     return status;
 }
 
-static bool send_sensor_reply(const reii_rf *radio, reii_rf_frame reply)
+static bool queue_sensor_request(const bench_tasks *tasks, bench_console *console, const sensor_request *request)
 {
-    uint8_t payload[REII_RF_SIZE];
-    reii_frame_encode(payload, reply);
-    reii_rf_send(radio, payload);
-    return reii_rf_listen(radio);
+    if (console->sensor_busy || xQueueSend(tasks->sensor_requests, request, 0) != pdTRUE) {
+        return false;
+    }
+    console->sensor_busy = true;
+    return true;
 }
 
-static bool reply_to_radio_load(const reii_rf *radio, board_io *board, bench_console *console,
-                                const reii_rf_frame *request)
+static void sensor_task(void *context)
 {
-    esp_rom_delay_us(REII_RF_TURN_MS * 1000);
-    reii_rf_frame reply = {.kind = REII_LOAD_RESULT, .run = request->run, .seq = request->seq};
-    reply.data[0] = run_radio_load_command(board, console, request, &reply.data[1]);
-    return send_sensor_reply(radio, reply);
+    const bench_tasks *tasks = context;
+    uint32_t load_run = 0;
+    sensor_request request;
+    for (;;) {
+        if (xQueueReceive(tasks->sensor_requests, &request, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        control_event complete = {.kind = CONTROL_SENSOR_COMPLETE, .wireless = request.wireless};
+        if (request.wireless) {
+            complete.frame.run = request.frame.run;
+            complete.frame.seq = request.frame.seq;
+            if (request.frame.kind == REII_ENCODER_REQUEST) {
+                complete.frame.kind = REII_ENCODER_RESULT;
+                complete.frame.data[0] = sensor_bench_radio_encoder(&request.frame, &complete.frame.data[1]);
+            } else {
+                complete.frame.kind = REII_LOAD_RESULT;
+                complete.frame.data[0] = run_radio_load_command(tasks->board, &load_run, &request.frame,
+                                                                &complete.frame.data[1]);
+            }
+        } else if (strncmp(request.line, "SENS LOAD ", 10) == 0) {
+            load_run = 0;
+            if (tasks->expander_ready && configure_hx711(tasks->board)) {
+                printf("SENS_LOAD,gpa=%d\n", REII_HX711_DATA_GPA);
+            } else {
+                puts("SENS_ERROR,load_setup");
+            }
+        } else if (!sensor_bench_command(request.line, request.outputs_active)) {
+            puts("SENS_ERROR,unknown_command");
+        }
+        /* Publish completion before flushing console output. */
+        xQueueSend(tasks->control_events, &complete, portMAX_DELAY);
+        if (!request.wireless) {
+            fflush(stdout);
+        }
+    }
 }
 
 static bool encoder_radio_allowed(const bench_console *console, const reii_rf_frame *request)
@@ -715,21 +808,6 @@ static bool encoder_radio_allowed(const bench_console *console, const reii_rf_fr
         || (console->brake == BRAKE_RELEASED && console->brake_rf_run != 0
             && request->run == console->brake_rf_run && request->data[0] == REII_ENCODER_READ
             && request->data[1] == REII_ENCODER_HOIST && request->data[2] == 0 && request->data[3] == 0);
-}
-
-static bool reply_to_radio_encoder(const reii_rf *radio, board_io *board, bench_console *console,
-                                   const reii_rf_frame *request)
-{
-    esp_rom_delay_us(REII_RF_TURN_MS * 1000);
-    poll_brake_test(board, console);
-    reii_rf_frame reply = {.kind = REII_ENCODER_RESULT, .run = request->run, .seq = request->seq};
-    reply.data[0] = sensor_bench_radio_encoder(request, &reply.data[1]);
-    const bool listening = send_sensor_reply(radio, reply);
-    if (!listening && console->brake_rf_run) {
-        finish_brake_test(board, console, "BRK_LINK_STOP");
-    }
-    poll_brake_test(board, console);
-    return listening;
 }
 
 static bool configure_lateral_mapping(board_io *board)
@@ -746,7 +824,7 @@ static bool configure_lateral_mapping(board_io *board)
 static reii_lat_status run_radio_lateral_command(board_io *board, bench_console *console,
                                                 const reii_rf_frame *request, uint8_t reply[3])
 {
-    if (brake_active(console)) {
+    if (brake_active(console) || (console->sensor_busy && request->data[0] != REII_LAT_STOP)) {
         return REII_LAT_BUSY;
     }
     if (request->data[0] == REII_LAT_MAP) {
@@ -769,30 +847,10 @@ static reii_lat_status run_radio_lateral_command(board_io *board, bench_console 
     return result;
 }
 
-static bool reply_to_radio_lateral(const reii_rf *radio, board_io *board, bench_console *console,
-                                   const reii_rf_frame *request)
+static void handle_console_line(const bench_tasks *tasks, bench_console *console)
 {
-    reii_rf_frame reply = {.kind = REII_LATERAL_RESULT, .run = request->run, .seq = request->seq};
-    const bool stop = request->data[0] == REII_LAT_STOP;
-    if (stop) {
-        /* Apply STOP before waiting for the STM32 to enter receive mode. */
-        reply.data[0] = run_radio_lateral_command(board, console, request, &reply.data[1]);
-    }
-    esp_rom_delay_us(REII_RF_TURN_MS * 1000);
-    lateral_bench_poll();
-    if (!stop) {
-        reply.data[0] = run_radio_lateral_command(board, console, request, &reply.data[1]);
-    }
-    const bool listening = send_sensor_reply(radio, reply);
-    if (!listening) {
-        lateral_bench_abort_radio();
-    }
-    lateral_bench_poll();
-    return listening;
-}
-
-static void handle_console_line(board_io *board, bool expander_ready, bench_console *console)
-{
+    board_io *board = tasks->board;
+    const bool expander_ready = tasks->expander_ready;
     console->line[console->used] = '\0';
     if (strncmp(console->line, "BRK ", 4) == 0) {
         handle_brake_command(board, expander_ready, console, console->line + 4);
@@ -804,19 +862,17 @@ static void handle_console_line(board_io *board, bool expander_ready, bench_cons
         snprintf(expected, sizeof expected, "SENS LOAD %d", REII_HX711_DATA_GPA);
         if (strcmp(console->line, expected) != 0 || outputs_active) {
             puts("SENS_ERROR,check_load_mapping_and_idle");
-        } else {
-            console->load_rf_run = 0;
-            if (expander_ready && configure_hx711(board)) {
-                printf("SENS_LOAD,gpa=%d\n", REII_HX711_DATA_GPA);
-            } else {
-                puts("SENS_ERROR,load_setup");
-            }
+            fflush(stdout);
+            return;
         }
-        fflush(stdout);
-        return;
     }
-    if (sensor_bench_command(console->line, outputs_active)) {
-        fflush(stdout);
+    if (strncmp(console->line, "SENS ", 5) == 0 || strcmp(console->line, "ENC") == 0
+        || strcmp(console->line, "ENC ZERO") == 0) {
+        sensor_request request = {.outputs_active = outputs_active};
+        memcpy(request.line, console->line, console->used + 1);
+        if (!queue_sensor_request(tasks, console, &request)) {
+            brake_console_reply("SENS_ERROR,busy\r\n");
+        }
         return;
     }
     if (brake_active(console)) {
@@ -824,6 +880,12 @@ static void handle_console_line(board_io *board, bool expander_ready, bench_cons
             puts("LAT_BLOCKED,brake_active");
             fflush(stdout);
         }
+        return;
+    }
+    if (console->sensor_busy && strncmp(console->line, "LAT ", 4) == 0
+        && strcmp(console->line, "LAT STOP") != 0 && strcmp(console->line, "LAT DISABLE") != 0
+        && strcmp(console->line, "LAT STATUS") != 0) {
+        brake_console_reply("LAT_BUSY\r\n");
         return;
     }
     if (strncmp(console->line, "LAT MAP ", 8) == 0) {
@@ -872,7 +934,7 @@ static void handle_console_line(board_io *board, bool expander_ready, bench_cons
     }
 }
 
-static void poll_console(board_io *board, bool expander_ready, bench_console *console)
+static void poll_console(const bench_tasks *tasks, bench_console *console)
 {
     uint8_t incoming[32];
     const int length = usb_serial_jtag_read_bytes(incoming, sizeof incoming, 0);
@@ -880,9 +942,9 @@ static void poll_console(board_io *board, bool expander_ready, bench_console *co
         const uint8_t byte = incoming[i];
         if (byte == '\r' || byte == '\n') {
             if (!console->discard_line && console->used) {
-                poll_brake_test(board, console);
+                poll_brake_test(tasks->board, console);
                 lateral_bench_poll();
-                handle_console_line(board, expander_ready, console);
+                handle_console_line(tasks, console);
             }
             console->used = 0;
             console->discard_line = false;
@@ -894,6 +956,202 @@ static void poll_console(board_io *board, bool expander_ready, bench_console *co
             }
         }
     }
+}
+
+typedef struct {
+    reii_rf_frame frame;
+    pwm_bench_result measurement;
+} hoist_pwm_result;
+
+static void prepare_radio_reply(const bench_tasks *tasks, bench_console *console,
+                                hoist_pwm_result *last_pwm, const reii_rf_frame *request)
+{
+    board_io *board = tasks->board;
+    radio_reply reply = {0};
+    if ((lateral_bench_active() && !lateral_bench_radio_active())
+        || (brake_active(console) && console->brake_rf_run == 0)) {
+        xQueueOverwrite(tasks->radio_replies, &reply);
+        return;
+    }
+
+    reply.frame.run = request->run;
+    reply.frame.seq = request->seq;
+    reply.send = true;
+    if (request->kind == REII_LATERAL_REQUEST
+        && (!lateral_bench_radio_running() || request->data[0] == REII_LAT_STOP || request->data[0] == REII_LAT_KEEP
+            || request->data[0] == REII_LAT_MOTION_TICK)) {
+        reply.frame.kind = REII_LATERAL_RESULT;
+        reply.frame.data[0] = run_radio_lateral_command(board, console, request, &reply.frame.data[1]);
+    } else if (lateral_bench_active()) {
+        reply.send = false;
+    } else if (request->kind == REII_BRAKE_REQUEST) {
+        reply.frame.kind = REII_BRAKE_RESULT;
+        reply.frame.data[0] = run_radio_brake_command(board, console, request, &reply.frame.data[1]);
+    } else if ((request->kind == REII_LOAD_REQUEST && !brake_active(console))
+               || (request->kind == REII_ENCODER_REQUEST && encoder_radio_allowed(console, request))) {
+        const sensor_request sample = {.frame = *request, .wireless = true};
+        if (queue_sensor_request(tasks, console, &sample)) {
+            return;
+        }
+        const bool load = request->kind == REII_LOAD_REQUEST;
+        reply.frame.kind = load ? REII_LOAD_RESULT : REII_ENCODER_RESULT;
+        reply.frame.data[0] = load ? REII_LOAD_BUSY : REII_ENCODER_UNAVAILABLE;
+    } else if (!brake_active(console) && request->kind == REII_PING) {
+        reply.frame = *request;
+        reply.frame.kind = REII_PONG;
+    } else if (!brake_active(console) && !console->sensor_busy && request->kind == REII_PWM_REQUEST) {
+        bool stream = false;
+        if (request->run != last_pwm->frame.run || request->seq != last_pwm->frame.seq) {
+            if (tasks->pwm_status == ESP_OK) {
+                stream = request->run == console->run && now_ms() - console->armed_ms < PWM_STREAM_ARM_MS;
+                if (stream) {
+                    console->run = 0;
+                }
+                /* The legacy scope test owns the outputs until its waveform ends. */
+                last_pwm->measurement = pwm_bench_measure(request->data, stream);
+            } else {
+                printf("PWM_ERROR,setup,%s\n", esp_err_to_name(tasks->pwm_status));
+            }
+            last_pwm->frame = (reii_rf_frame){.run = request->run, .seq = request->seq, .kind = REII_PWM_RESULT};
+            memcpy(last_pwm->frame.data, last_pwm->measurement.duty, REII_PWM_CHANNELS);
+            last_pwm->frame.data[REII_PWM_CHANNELS] = last_pwm->measurement.flags;
+        }
+        reply.frame = last_pwm->frame;
+        reply.pwm = last_pwm->measurement;
+        /* The stream exceeds the reply window. A repeat reads the cached measurement. */
+        reply.send = !stream;
+    } else {
+        reply.send = false;
+    }
+    xQueueOverwrite(tasks->radio_replies, &reply);
+}
+
+static void handle_control_event(const bench_tasks *tasks, bench_console *console,
+                                 hoist_pwm_result *last_pwm, const control_event *event)
+{
+    radio_reply reply = {0};
+    switch (event->kind) {
+    case CONTROL_RADIO_REQUEST:
+        prepare_radio_reply(tasks, console, last_pwm, &event->frame);
+        return;
+    case CONTROL_RELEASE_ACTIVE:
+        reply.send = console->brake == BRAKE_RELEASED && console->brake_rf_run == event->frame.run
+            && console->brake_rf_seq == event->frame.seq;
+        break;
+    case CONTROL_RADIO_STOP:
+        lateral_bench_abort_radio();
+        if (console->brake_rf_run) {
+            finish_brake_test(tasks->board, console, "BRK_LINK_STOP");
+        }
+        break;
+    case CONTROL_SENSOR_COMPLETE:
+        console->sensor_busy = false;
+        if (!event->wireless) {
+            return;
+        }
+        reply.send = true;
+        reply.frame = event->frame;
+        break;
+    }
+    xQueueOverwrite(tasks->radio_replies, &reply);
+}
+
+static void control_task(void *context)
+{
+    const bench_tasks *tasks = context;
+    bench_console console = {.brake = tasks->brake_ready ? BRAKE_IDLE : BRAKE_UNCONFIGURED};
+    hoist_pwm_result last_pwm = {0};
+    for (;;) {
+        poll_brake_test(tasks->board, &console);
+        lateral_bench_poll();
+        if (tasks->usb_ready) {
+            poll_console(tasks, &console);
+        }
+        control_event event;
+        if (xQueueReceive(tasks->control_events, &event, 1) == pdTRUE) {
+            poll_brake_test(tasks->board, &console);
+            lateral_bench_poll();
+            handle_control_event(tasks, &console, &last_pwm, &event);
+        }
+    }
+}
+
+static radio_reply ask_control(const bench_tasks *tasks, control_event_kind kind, reii_rf_frame frame)
+{
+    const control_event event = {.kind = kind, .frame = frame};
+    radio_reply reply = {0};
+    xQueueSend(tasks->control_events, &event, portMAX_DELAY);
+    xQueueReceive(tasks->radio_replies, &reply, portMAX_DELAY);
+    return reply;
+}
+
+static void log_radio_reply(const radio_reply *reply, reii_tx_report tx)
+{
+    const reii_rf_frame *frame = &reply->frame;
+    if (frame->kind == REII_PWM_RESULT) {
+        const pwm_bench_result *pwm = &reply->pwm;
+        printf("PWM_CHECK,%08" PRIx32 ",%" PRIu32 ",period_us=%u/%u/%u,duty=%u/%u/%u,"
+               "pulses=%u/%u/%u,span_us=%" PRIu32 "/%" PRIu32 "/%" PRIu32 ",flags=%u\n",
+               frame->run, frame->seq,
+               (unsigned)pwm->period_us[0], (unsigned)pwm->period_us[1], (unsigned)pwm->period_us[2],
+               (unsigned)frame->data[0], (unsigned)frame->data[1], (unsigned)frame->data[2],
+               pwm->pulses[0], pwm->pulses[1], pwm->pulses[2],
+               pwm->span_us[0], pwm->span_us[1], pwm->span_us[2], (unsigned)frame->data[REII_PWM_CHANNELS]);
+        fflush(stdout);
+    } else if (frame->kind == REII_PONG) {
+        printf("RF_RX,%08" PRIx32 ",%" PRIu32 ",%s,%d\n",
+               frame->run, frame->seq, reii_rf_tx_name(tx.state), tx.retries);
+    }
+}
+
+static void radio_task(void *context)
+{
+    const bench_tasks *tasks = context;
+    for (;;) {
+        uint8_t payload[REII_RF_SIZE];
+        const int received = reii_rf_receive(tasks->radio, payload);
+        if (received < 0) {
+            ask_control(tasks, CONTROL_RADIO_STOP, (reii_rf_frame){0});
+            puts("RF_ERROR,radio_rx");
+            break;
+        }
+        reii_rf_frame frame;
+        if (received == 1 && reii_frame_decode(payload, &frame)) {
+            const bool stop = (frame.kind == REII_LATERAL_REQUEST && frame.data[0] == REII_LAT_STOP)
+                || (frame.kind == REII_BRAKE_REQUEST && frame.data[0] == REII_BRK_STOP);
+            /* Apply STOP while the ground station is still turning around. */
+            radio_reply reply = {0};
+            if (stop) {
+                reply = ask_control(tasks, CONTROL_RADIO_REQUEST, frame);
+            }
+            vTaskDelay(pdMS_TO_TICKS(REII_RF_TURN_MS) + 1);
+            if (!stop) {
+                reply = ask_control(tasks, CONTROL_RADIO_REQUEST, frame);
+            }
+            reii_tx_report tx = {0};
+            if (reply.send) {
+                reii_frame_encode(payload, reply.frame);
+                const bool released = frame.kind == REII_BRAKE_REQUEST && frame.data[0] == REII_BRK_RELEASE
+                    && reply.frame.data[0] == REII_BRK_OK;
+                tx = reii_rf_send(tasks->radio, payload);
+                if (released && tx.state == REII_TX_MAX_RT
+                    && ask_control(tasks, CONTROL_RELEASE_ACTIVE, frame).send) {
+                    tx = reii_rf_send(tasks->radio, payload);
+                }
+                const bool listening = reii_rf_listen(tasks->radio);
+                if (!listening || (released && tx.state != REII_TX_ACK)) {
+                    ask_control(tasks, CONTROL_RADIO_STOP, frame);
+                }
+                if (!listening) {
+                    puts("RF_ERROR,turnaround");
+                    break;
+                }
+            }
+            log_radio_reply(&reply, tx);
+        }
+        vTaskDelay(1);
+    }
+    vTaskDelete(NULL);
 }
 
 void app_main(void)
@@ -918,12 +1176,14 @@ void app_main(void)
         printf("PWM_ERROR,stream_console\n");
     }
 
-    board_io board = {0};
+    static board_io board;
+    board.expander_lock = xSemaphoreCreateRecursiveMutex();
+    ESP_ERROR_CHECK(board.expander_lock ? ESP_OK : ESP_ERR_NO_MEM);
     const bool expander_ready = setup_expander(&board);
-    bench_console console = {0};
+    bool brake_ready = false;
     if (expander_ready) {
         if (!brake_pin_conflict() && configure_brake_low(&board)) {
-            console.brake = BRAKE_IDLE;
+            brake_ready = true;
             puts("BRK_READY,BRK HELP for USB brake signal tests");
         } else {
             puts("BRK_ERROR,output_setup");
@@ -932,7 +1192,7 @@ void app_main(void)
     lateral_bench_init();
     sensor_bench_init();
 
-    const reii_rf radio = {&board, esp_spi, esp_ce, esp_rom_delay_us, now_ms};
+    static const reii_rf radio = {&board, esp_spi, esp_ce, esp_rom_delay_us, now_ms};
     bool radio_ready = false;
     if (!expander_ready) {
         printf("RF_ERROR,expander_init\n");
@@ -949,106 +1209,22 @@ void app_main(void)
                REII_RF_ARC, REII_RF_ARD_US, REII_RF_CE_GPA);
     }
 
-    reii_rf_frame last_pwm_reply = {0};
-    pwm_bench_result last_pwm_measurement = {0};
-    for (;;) {
-        poll_brake_test(&board, &console);
-        lateral_bench_poll();
-        if (usb_ready) {
-            poll_console(&board, expander_ready, &console);
-        }
-        /* A USB test and output-clear recovery retain exclusive use of the expander. */
-        if ((lateral_bench_active() && !lateral_bench_radio_active())
-            || (brake_active(&console) && console.brake_rf_run == 0)) {
-            vTaskDelay(1);
-            continue;
-        }
-        if (!radio_ready) {
-            if (!usb_ready) {
-                return;
-            }
-            vTaskDelay(1);
-            continue;
-        }
-        uint8_t payload[REII_RF_SIZE];
-        int received = reii_rf_receive(&radio, payload);
-        if (received < 0) {
-            lateral_bench_abort_radio();
-            if (console.brake_rf_run) {
-                finish_brake_test(&board, &console, "BRK_LINK_STOP");
-            }
-            printf("RF_ERROR,radio_rx\n");
-            radio_ready = false;
-            continue;
-        }
-        reii_rf_frame frame;
-        const bool decoded = received == 1 && reii_frame_decode(payload, &frame);
-        if (decoded && frame.kind == REII_LATERAL_REQUEST
-            && (!lateral_bench_radio_running() || frame.data[0] == REII_LAT_STOP)) {
-            radio_ready = reply_to_radio_lateral(&radio, &board, &console, &frame);
-        } else if (lateral_bench_active()) {
-            /* Service the local pulse deadline between radio checks. */
-            vTaskDelay(1);
-            continue;
-        } else if (decoded && frame.kind == REII_BRAKE_REQUEST) {
-            radio_ready = reply_to_radio_brake(&radio, &board, &console, &frame);
-        } else if (decoded && !brake_active(&console) && frame.kind == REII_LOAD_REQUEST) {
-            radio_ready = reply_to_radio_load(&radio, &board, &console, &frame);
-        } else if (decoded && frame.kind == REII_ENCODER_REQUEST && encoder_radio_allowed(&console, &frame)) {
-            radio_ready = reply_to_radio_encoder(&radio, &board, &console, &frame);
-        } else if (decoded && !brake_active(&console)
-                   && (frame.kind == REII_PING || frame.kind == REII_PWM_REQUEST)) {
-            /* Let the ground station finish retrying and enter RX. */
-            esp_rom_delay_us(REII_RF_TURN_MS * 1000);
-            bool stream = false;
-            if (frame.kind == REII_PWM_REQUEST) {
-                if (frame.run != last_pwm_reply.run || frame.seq != last_pwm_reply.seq) {
-                    /* An immediate retry of this request returns the saved measurement. */
-                    if (pwm_status == ESP_OK) {
-                        stream = !lateral_bench_active() && frame.run == console.run
-                            && now_ms() - console.armed_ms < PWM_STREAM_ARM_MS;
-                        if (stream) {
-                            console.run = 0;
-                        }
-                        last_pwm_measurement = pwm_bench_measure(frame.data, stream);
-                    } else {
-                        printf("PWM_ERROR,setup,%s\n", esp_err_to_name(pwm_status));
-                    }
-                    last_pwm_reply = (reii_rf_frame){.run = frame.run, .seq = frame.seq, .kind = REII_PWM_RESULT};
-                    memcpy(last_pwm_reply.data, last_pwm_measurement.duty, REII_PWM_CHANNELS);
-                    last_pwm_reply.data[REII_PWM_CHANNELS] = last_pwm_measurement.flags;
-                }
-                frame = last_pwm_reply;
-            } else {
-                frame.kind = REII_PONG;
-            }
-            reii_tx_report tx = {0};
-            bool listening = true;
-            /* A stream exceeds the sender's reply window. It can fetch the saved result afterward. */
-            if (!stream) {
-                reii_frame_encode(payload, frame);
-                tx = reii_rf_send(&radio, payload);
-                listening = reii_rf_listen(&radio);
-            }
-            if (frame.kind == REII_PWM_RESULT) {
-                printf("PWM_CHECK,%08" PRIx32 ",%" PRIu32 ",period_us=%u/%u/%u,duty=%u/%u/%u,"
-                       "pulses=%u/%u/%u,span_us=%" PRIu32 "/%" PRIu32 "/%" PRIu32 ",flags=%u\n",
-                       frame.run, frame.seq,
-                       (unsigned)last_pwm_measurement.period_us[0], (unsigned)last_pwm_measurement.period_us[1],
-                       (unsigned)last_pwm_measurement.period_us[2], (unsigned)frame.data[0], (unsigned)frame.data[1],
-                       (unsigned)frame.data[2], last_pwm_measurement.pulses[0], last_pwm_measurement.pulses[1],
-                       last_pwm_measurement.pulses[2], last_pwm_measurement.span_us[0], last_pwm_measurement.span_us[1],
-                       last_pwm_measurement.span_us[2], (unsigned)frame.data[REII_PWM_CHANNELS]);
-                fflush(stdout);
-            } else {
-                printf("RF_RX,%08" PRIx32 ",%" PRIu32 ",%s,%d\n",
-                       frame.run, frame.seq, reii_rf_tx_name(tx.state), tx.retries);
-            }
-            if (!listening) {
-                printf("RF_ERROR,turnaround\n");
-                radio_ready = false;
-            }
-        }
-        vTaskDelay(1);
+    static bench_tasks tasks;
+    tasks = (bench_tasks){
+        .board = &board, .radio = &radio, .expander_ready = expander_ready,
+        .usb_ready = usb_ready, .brake_ready = brake_ready, .pwm_status = pwm_status,
+        .control_events = xQueueCreate(4, sizeof(control_event)),
+        .radio_replies = xQueueCreate(1, sizeof(radio_reply)),
+        .sensor_requests = xQueueCreate(1, sizeof(sensor_request)),
+    };
+    ESP_ERROR_CHECK(tasks.control_events && tasks.radio_replies && tasks.sensor_requests ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(sensor_task, "bench_sensors", 4096, &tasks, SENSOR_PRIORITY, NULL) == pdPASS
+                    ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(control_task, "bench_control", 6144, &tasks, CONTROL_PRIORITY, NULL) == pdPASS
+                    ? ESP_OK : ESP_ERR_NO_MEM);
+    if (radio_ready) {
+        ESP_ERROR_CHECK(xTaskCreate(radio_task, "bench_radio", 4096, &tasks, RADIO_PRIORITY, NULL) == pdPASS
+                        ? ESP_OK : ESP_ERR_NO_MEM);
     }
+    puts("BENCH_TASKS_READY");
 }

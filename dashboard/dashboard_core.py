@@ -350,11 +350,14 @@ class DashboardClient:
             self.event(self.notice)
         return cid
 
-    def move(self,mode,s,h,speed_s,speed_h,zvd=True):
+    def _move_origin(self):
         self._motion_allowed()
         self._require_idle()
         if not self._referenced():raise ValueError('HOME both axes first')
-        start=self._position()
+        return self._position()
+
+    def move(self,mode,s,h,speed_s,speed_h,zvd=True):
+        start = self._move_origin()
         if mode=='Trolley only':
             route=[start,[number(s, 'Trolley target'),start[1]]]
         elif mode=='Hoist only':
@@ -363,6 +366,21 @@ class DashboardClient:
             route=plan_route(start,[number(s, 'Trolley target'),number(h, 'Payload height')],self.cfg)
         else:
             raise ValueError('Unknown move mode')
+        self._queue_move_route(route, speed_s, speed_h, zvd)
+
+    def move_step(self, axis, direction, distance_m, zvd=True):
+        if axis not in ('lateral', 'hoist') or direction not in (-1, 1):
+            raise ValueError('Invalid step direction')
+        distance = number(distance_m, 'Step distance')
+        if distance <= 0:
+            raise ValueError('Enter a positive step distance in metres')
+        start = self._move_origin()
+        target = start.copy()
+        target[0 if axis == 'lateral' else 1] += direction * distance
+        speeds = self.cfg['jog_speed_mps']
+        self._queue_move_route([start, target], speeds['lateral'], speeds['hoist'], zvd)
+
+    def _queue_move_route(self, route, speed_s, speed_h, zvd):
         ok,why=route_clear(route,self.cfg)
         if not ok:raise ValueError(why+'; try Planned route')
         tasks=[]

@@ -61,6 +61,19 @@ enum {
     REII_LAT_RESULT,
     REII_LAT_COUNT,
     REII_LAT_STOP,
+    REII_LAT_ENABLE_TEST,
+    REII_LAT_KEEP,
+    REII_LAT_MOTION_INFO,
+    REII_LAT_MOTION_ARM,
+    REII_LAT_MOTION_REVERSE,
+    REII_LAT_MOTION_FORWARD,
+    REII_LAT_MOTION_TICK,
+};
+
+enum {
+    REII_LAT_ENABLE_TIMED,
+    REII_LAT_ENABLE_HOLD,
+    REII_LAT_ENABLE_KEEP,
 };
 
 typedef enum {
@@ -77,14 +90,21 @@ typedef enum {
     REII_LAT_LOW_UNCONFIRMED,
     REII_LAT_NO_COUNT,
     REII_LAT_START_FAILED,
+    REII_LAT_POSITION_LIMIT,
+    REII_LAT_NO_PROGRESS,
+    REII_LAT_WRONG_DIRECTION,
+    REII_LAT_ENABLE_HIGH_UNCONFIRMED,
+    REII_LAT_LINK_EXPIRED,
 } reii_lat_status;
 
-/* ARM and START settings pack the output index, duration high bit and scope flag. */
+/* Ramp requests put the hold time in seconds in the duration field. */
 enum {
     REII_LAT_OUTPUT_MASK = 0x03,
     REII_LAT_DURATION_HIGH = 0x04,
     REII_LAT_SCOPE = 0x08,
-    REII_LAT_SETTINGS_MASK = 0x0f,
+    REII_LAT_RAMP = 0x10,
+    REII_LAT_RAMP_ENABLE = 0x20,
+    REII_LAT_SETTINGS_MASK = 0x3f,
 };
 
 enum {
@@ -149,7 +169,11 @@ enum {
     REII_BRK_ARM,
     REII_BRK_RELEASE,
     REII_BRK_KEEP,
+    REII_BRK_FEATURES,
 };
+
+#define REII_BRK_FAST_TEST_MS 100U
+#define REII_BRK_FAST_TEST_FLAG (1UL << 16)
 
 typedef enum {
     REII_BRK_OK,

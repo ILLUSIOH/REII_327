@@ -30,21 +30,21 @@
 #define REII_HOIST_ENCODER_A_GPIO GPIO_NUM_18   /* IOA, green */
 #define REII_HOIST_ENCODER_B_GPIO GPIO_NUM_10   /* IOB, white */
 #define REII_HX711_CLOCK_GPIO GPIO_NUM_43      /* TXD, console uses native USB */
-#define REII_HX711_DATA_GPA 4                  /* J3 PA4, expected U4 pin 25 */
+#define REII_HX711_DATA_GPA 4                  /* U4 pin 25 */
 #define REII_LATERAL_M1_RPWM_GPIO GPIO_NUM_41   /* IO4 */
 #define REII_LATERAL_M1_LPWM_GPIO GPIO_NUM_1    /* IO6 */
 #define REII_LATERAL_M2_RPWM_GPIO GPIO_NUM_42   /* IO5 */
 #define REII_LATERAL_M2_LPWM_GPIO GPIO_NUM_44   /* RXD */
 
-/* The J3 PA7 CE lead has continuity to U4 GPA7 (pin 28). */
+/* The fitted J3 CE lead has continuity to U4 GPA7 (pin 28). */
 #define REII_RF_CE_GPA 7
 
-/* Brake bench candidates. Confirm the printed pads against U4 before arming. */
-#define REII_BRAKE_MAGNET_GPA 5 /* J3 PA5, U4 pin 26 */
-#define REII_BRAKE_LATCH_GPA 2  /* J3 PA2, U4 pin 23 */
+/* Confirm the brake pads against the U4 package pins before arming. */
+#define REII_BRAKE_MAGNET_GPA 5 /* U4 pin 26 */
+#define REII_BRAKE_LATCH_GPA 2  /* U4 pin 23 */
 #define REII_BRAKE_UPPER_GPB 2  /* J4 PB2, U4 pin 3 */
 
-/* J3 printed PA3, expected U4 pin 24. LAT MAP must confirm this after continuity. */
+/* U4 pin 24. Verify continuity from the J3 enable pad before LAT MAP. */
 #ifndef REII_LATERAL_ENABLE_GPA
 #define REII_LATERAL_ENABLE_GPA 3
 #endif
