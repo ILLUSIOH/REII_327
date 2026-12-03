@@ -61,3 +61,17 @@ For the ESP32-S3 responder, open an ESP-IDF 6.0.3 terminal in [dashboard/radio_b
 Flash the boards using ESP-IDF for ESP32-S3 and STM32CubeProgrammer for STM32F411. [Build and flash procedures](dashboard/radio_bench/README.md#2-build-and-flash-the-esp32-responder)
 
 If you have the bench hardware, install the optional serial dependency with `py -3 -m pip install -r dashboard/requirements-hardware.txt` and follow the [radio and sensor bench guide](dashboard/radio_bench/README.md). The simulator, numerical model and controller bench checks cover separate parts of the system.
+
+## Flash a prebuilt ESP32-S3 image
+
+The merged image for the v3 100 ms watchdog bench candidate contains the bootloader, partition table and application. It supports a first-time installation on the project ESP32-S3 board.
+
+1. Isolate drive and brake power. Connect the ESP32-S3 by USB and find its COM port in Windows Device Manager. Close programs using that port.
+2. Open PowerShell in the folder containing the supplied merged image. Replace `COM9` with the ESP32-S3 port and run the commands below. Use `python` in place of `py` if that is how Python is installed.
+
+```powershell
+py -m pip install esptool
+py -m esptool --chip esp32s3 --port COM9 write-flash 0x0 ".\REII327_ESP32S3_v3_100ms_merged_50d5250.bin"
+```
+
+Wait for esptool to verify the write. If it cannot connect, hold **BOOT**, tap **EN/RESET**, release **BOOT**, then check the port and retry. [esptool installation](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/installation.html) · [ESP32-S3 boot mode](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/advanced-topics/boot-mode-selection.html)
