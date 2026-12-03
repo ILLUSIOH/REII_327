@@ -2,6 +2,8 @@
 
 Source for the REII327 remote-control dashboard, anti-sway and obstacle-planning studies, and STM32F411 and ESP32-S3 bench firmware.
 
+The **Wireless dashboard** is the main operator interface for the crane hardware.
+
 ## Run the dashboard in simulation
 
 1. On Windows, install Python 3.10 or later with Tcl/Tk support.
