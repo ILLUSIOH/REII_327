@@ -1,4 +1,5 @@
 """REII crane dashboard. Start with START_DASHBOARD.bat."""
+from argparse import ArgumentParser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -67,7 +68,8 @@ DIRECTION_KEYS = {'Up': ('hoist', 1), 'Left': ('lateral', -1),
 
 class Dashboard:
     def __init__(self,root,cfg,*,calibration_path=ROOT/'hx711_calibration.json',
-                 lateral_calibration_path=ROOT/'lateral_encoder_calibration.json'):
+                 lateral_calibration_path=ROOT/'lateral_encoder_calibration.json',
+                 start_wireless=False):
         self.root=root;self.cfg=cfg;self.client=DashboardClient(cfg)
         self.calibration_path = calibration_path
         self.lateral_calibration_path = lateral_calibration_path
@@ -117,7 +119,14 @@ class Dashboard:
         self.state_line=tk.StringVar(value='Waiting for controller telemetry')
         self.badge=tk.StringVar(value='SIMULATION')
         self.styles();self.build();self.bind_keys()
-        self.root.after(100,self.connect);self.root.after(30,self.tick)
+        if start_wireless:
+            self.mode.set(WIRELESS_MONITOR)
+            self.show_bench(WIRELESS_MONITOR)
+            self.status.set('Select the STM32 COM port and click Connect. For offline review, select Simulation and click Connect.')
+            self.tick()
+        else:
+            self.root.after(100, self.connect)
+            self.root.after(30, self.tick)
 
     def styles(self):
         style=ttk.Style(self.root);style.theme_use('clam')
@@ -1931,6 +1940,10 @@ class Dashboard:
 
 
 def main():
+    parser = ArgumentParser(description='Run the REII crane dashboard.')
+    parser.add_argument('--wireless', action='store_true',
+                        help='open the Wireless dashboard in a disconnected state')
+    args = parser.parse_args()
     try:
         cfg=load_config(ROOT/'dashboard_config.json')
     except (ValueError,OSError,KeyError,TypeError) as err:
@@ -1940,7 +1953,9 @@ def main():
     except tk.TclError as err:
         print('Tkinter could not open a display:',err)
         print('Check Tkinter with: py -m tkinter');return 1
-    Dashboard(root,cfg);root.mainloop();return 0
+    Dashboard(root, cfg, start_wireless=args.wireless)
+    root.mainloop()
+    return 0
 
 
 if __name__=='__main__':

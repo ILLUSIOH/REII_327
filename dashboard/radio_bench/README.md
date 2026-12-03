@@ -28,16 +28,10 @@ Disconnect the drive, motors and powered brake from the controller for this test
 
 Run relative paths from the repository root and use the COM ports assigned on your PC.
 
-Use the ESP-IDF v6.0 environment for ESP32-S3 from the starter guide. The responder is a separate ESP-IDF project. It drives GPIO47 to enable 3.3VP, resets and configures the expander through GPIO5 and I²C on GPIO8/9, and deselects the other shared SPI devices. It starts receiving after the radio register readbacks pass.
+Use the ESP-IDF 6.0.3 terminal for ESP32-S3 from your Espressif installation. The responder is a separate ESP-IDF project. It drives GPIO47 to enable 3.3VP, resets and configures the expander through GPIO5 and I²C on GPIO8/9, and deselects the other shared SPI devices. It starts receiving after the radio register readbacks pass.
 
 1. Use the pin assignments in [board_config.h](esp32s3/main/board_config.h), including GPA7 for CE.
 2. In an **ESP-IDF terminal**, change to the responder directory. Windows assigned `COM9` to the ESP32's native USB Serial/JTAG port on this bench. Use the currently assigned port if it changes. Run `set-target` only when setting up a fresh build.
-
-To open the installed ESP-IDF 6.0.3 terminal from Command Prompt on this PC, run this line first. The script policy applies to that PowerShell session.
-
-~~~cmd
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -NoExit -File "C:\Espressif\tools\Microsoft.v6.0.3.PowerShell_profile.ps1"
-~~~
 
 ~~~powershell
 Set-Location '.\dashboard\radio_bench\esp32s3'
@@ -50,7 +44,13 @@ idf.py -p COM9 flash monitor
 
 ## 3. Build and flash the STM32 sender
 
-The built sender is [reii_rf_sender.elf](stm32f411/build/reii_rf_sender.elf) for the teaching board's **STM32F411RET6**. Programming it replaces the current STM32 application. Save any firmware you need to restore.
+The sender targets the teaching board’s **STM32F411RET6**. Build it from the repository root with STM32CubeF4 v1.28.3 and the Arm GNU toolchain installed. The build script accepts `-CubeF4` and `-Gcc` for custom tool locations.
+
+~~~cmd
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File .\dashboard\radio_bench\stm32f411\build.ps1
+~~~
+
+The build creates `dashboard\radio_bench\stm32f411\build\reii_rf_sender.elf`. Install STM32CubeProgrammer to flash the ELF. Save any existing firmware you need to restore before flashing.
 
 1. With the board unpowered, fit the CP210x shunts across positions 4 and 5 as described above. Connect the CP210x USB port, close any terminal or programmer using COM5, and leave the ESP32 monitor on COM9 open.
 2. On the NWU STM32F411 shield, hold **BOOT0 (SW2)** and **BOOT1 (SW3)** together. Press and release **RESET (SW1)** while holding both, then release both BOOT buttons. On this shield SW2 drives BOOT0 high and SW3 pulls BOOT1 low through R15. These levels select the STM32 ROM bootloader at reset. [STM32F411 boot configuration](https://www.st.com/resource/en/reference_manual/dm00119316.pdf)
@@ -62,12 +62,6 @@ The built sender is [reii_rf_sender.elf](stm32f411/build/reii_rf_sender.elf) for
 ~~~
 
 4. With both BOOT buttons released, press and release RESET again to run the sender. The sender waits for commands from the PC test script.
-
-To rebuild after source changes, run this from `Codex_Workspace` in Command Prompt. The script uses the installed STM32CubeIDE Arm compiler and STM32CubeF4 HAL, startup code and linker script.
-
-~~~cmd
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File .\dashboard\radio_bench\stm32f411\build.ps1
-~~~
 
 ### Configure a CubeMX project
 

@@ -1,6 +1,6 @@
 # REII crane dashboard - start here
 
-The dashboard starts in **Simulation**. Choose **Wireless dashboard → COM5 → Connect** for hoist travel, calibrated lateral travel and speed, HX711 readings and brake signal controls over the STM32 radio bridge. **Sensor bench** and **USB lateral PWM bench** use direct ESP32 USB. **PWM bench** uses the STM32 for the hoist radio test. **USB serial** runs the proposed `REII-DASH-1` crane protocol.
+The Windows launcher opens **Wireless dashboard** disconnected. Choose the STM32 COM port and click **Connect** for hoist travel, calibrated lateral travel and speed, HX711 readings and brake signal controls over the STM32 radio bridge. For offline review, select **Simulation** and click **Connect**. **Sensor bench** and **USB lateral PWM bench** use direct ESP32 USB. **PWM bench** uses the STM32 for the hoist radio test. **USB serial** runs the proposed `REII-DASH-1` crane protocol.
 
 Choose **Vertical encoder bench** or **Lateral encoder bench** on the STM32 port (usually COM5) for a wireless encoder check. Both show A/B and signed counts. The vertical bench uses the measured hoist factor for rope travel. The lateral bench captures measured distance trials for travel and speed. Both export raw and zero-relative counts to CSV. [Vertical encoder setup](radio_bench/README.md#12-check-the-vertical-encoder-over-nrf24) · [Lateral encoder setup](radio_bench/README.md#13-check-the-lateral-encoder-over-nrf24)
 
@@ -11,7 +11,7 @@ Choose **Wireless lateral PWM bench** on COM5 for short scope pulses or a one-mo
 Double-click [START_DASHBOARD.bat](START_DASHBOARD.bat) in this folder. You can also launch from PowerShell in this folder.
 
 ```powershell
-py -3 -B .\reii_dashboard.py
+py -3 -B .\reii_dashboard.py --wireless
 ```
 
 Use Python 3.10 or later with Tkinter. The serial modes also need the optional [pyserial dependency](requirements-hardware.txt) installed in that Python.
